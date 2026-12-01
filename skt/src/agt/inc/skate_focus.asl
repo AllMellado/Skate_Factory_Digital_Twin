@@ -19,11 +19,11 @@
 eff_budget(B) :- order_energy_budget(B).
 eff_budget(B) :- energy_budget(B).
 
-// key of this agent's reproducible random draws: the order reference of a web order, else its name
-speed_key(C) :- order_mode(given(C,_,_,_,_,_,_)).
+// key of this order's reproducible random draws: the customer / order reference (an agent now serves many orders)
+speed_key(C) :- order_spec(C,_,_,_,_,_,_,_,_).
 speed_key(Me) :- .my_name(Me).
 
-focus_strength(100).      // size of the soft cost next to a norm severity (~100)
+focus_strength(100). // size of the soft cost next to a norm severity (~100)
 focus_min_mult(0.5).
 focus_max_mult(2.5).
 
@@ -37,9 +37,8 @@ norm_dimension(n_max_duration,    time).
 norm_dimension(n_energy_budget,   energy).
 norm_dimension(n_content_correct, quality).
 
-// The customer's profile only counts if it came from a trusted intake agent.
-+!choose_focus :
-      order_mode(given(_,_,_,_,_,_,focus(T,E,Q)))[source(S)] & trusted_intake(L) & .member(S,L) & T + E + Q > 0 <-
+// The customer's profile counts when the order brings one (order_queue only takes orders from intake clerks).
++!choose_focus : order_spec(_,_,_,_,_,_,focus(T,E,Q),_,_) & T + E + Q > 0 <-
    !set_focus(T,E,Q,"customer").
 
 +!choose_focus <-

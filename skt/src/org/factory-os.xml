@@ -16,7 +16,7 @@
   <structural-specification>
     <role-definitions>
       <role id="org_manager"/>        <!-- authorises roles, owns the organisation -->
-      <role id="intake_clerk"/>       <!-- may admit new orders (skate_creator, order_intake) -->
+      <role id="intake_clerk"/>       <!-- may admit new orders (order_creator, order_intake) -->
       <role id="order_builder"/>      <!-- a skateboard agent; one per order, only for its own order -->
       <role id="quality_inspector"/>  <!-- may assert norm facts, i.e. complete norms -->
       <role id="regulator"/>          <!-- may amend the regulation (scenario skt_regulation.jcm) -->

@@ -6,6 +6,11 @@ public class TorqueStation extends AbstractWorkstationArtifact {
 
     @Override protected double defaultEnergyCost() { return 20.0; }
 
+    /** The usual way (see generated skt.jcm): the instance letter only; capacity and tuning come from config/factory.conf. */
+    void init(String instanceId) {
+        setup(instanceId, 1);
+    }
+
     void init(String instanceId, int capacity) {
         setup(instanceId, capacity);
     }

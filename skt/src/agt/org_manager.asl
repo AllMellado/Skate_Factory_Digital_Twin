@@ -3,16 +3,19 @@
 //     creates the group and the norm board from it
 //   - for every agent that needs a role: AUTHORISES it, then ACTIVATES the agent's
 //     own adopt_role plan (adoptRole is self-service in Moise, see inc/org_member.asl)
-//   - admits new skateboard agents on request of an intake_clerk
-//   - takes order_builder back when the order is finished
+//   - gives a skate_handler of the pool the order_builder role for the order it has just claimed
+//     from order_queue (admit_worker), and takes the role back when that order is finished
+// It starts from the goal given in the .jcm (agent org_manager: ... { goals: start }).
 // Permissions are enforced in the artifacts (OrgLedger / SecureGroupBoard), not here.
 
 staff([agent(quality_control, quality_inspector),
-       agent(skate_creator,   intake_clerk),
+       agent(order_creator,   intake_clerk),
        agent(order_intake,    intake_clerk)]).
 
-!start.
+{ include("workspace.asl") }
+
 +!start <-
+   !await_factory;     // (inc/workspace.asl) the org artifacts are created in the factory's workspace
    .my_name(Me);
    makeArtifact("factory_org","skt.FactoryOrg",[Me],LedgerId);
    focus(LedgerId);
@@ -37,7 +40,8 @@ staff([agent(quality_control, quality_inspector),
    if (RegMode > 0) { .concat(Staff0,[agent(regulator,regulator)],Staff); } else { Staff = Staff0; }
    !assign_staff(Staff);
    markReady[artifact_id(LedgerId)];
-   .print("Organisation ready.").
+   .print("Organisation ready.");
+   !watch_factory.
 
 +!assign_staff([]) <- true.
 +!assign_staff([agent(Name,Role)|Rest]) <-
@@ -53,6 +57,8 @@ staff([agent(quality_control, quality_inspector),
 
 +!ask_adopt(Name,Role,_) <- .send(Name,achieve,adopt_role(Role)).
 -!ask_adopt(Name,Role,N) : N < 50 <- .wait(200); N1 = N + 1; !ask_adopt(Name,Role,N1).   // agent not created yet
+// the agent never appeared (e.g. "regulator" with skt.regulation on): the organisation must still become ready
+-!ask_adopt(Name,Role,_) <- .print("WARNING: there is no agent ",Name," - role ",Role," not handed out").
 
 +!wait_role(Name,Role,_) <-
    ?ledger_id(LedgerId);
@@ -61,21 +67,39 @@ staff([agent(quality_control, quality_inspector),
 -!wait_role(Name,Role,N) : N < 100 <- .wait(100); N1 = N + 1; !wait_role(Name,Role,N1).
 -!wait_role(Name,Role,_) <- .print("WARNING: ",Name," never adopted ",Role).
 
-// A clerk (skate_creator / order_intake) announces a new skateboard agent.
-+!admit(Name)[source(Requester)] <-
+// A clerk (order_creator / order_intake) announces a new skateboard agent.
+// A skateboard agent of the pool has just taken an order from order_queue and asks for the role to build it.
+// What counts is the CLAIM kept by order_queue (an agent cannot make one up: only registered workers can take an order,
+// and taking is the only way to get a claim). Nobody else, and nobody without an order, gets the role.
++!admit_worker[source(Requester)] <-
    ?ledger_id(LedgerId);
-   hasRole(Requester,intake_clerk,IsClerk)[artifact_id(LedgerId)];
-   hasRole(Name,order_builder,Already)[artifact_id(LedgerId)];
-   if (IsClerk == true & Already == false) {
-      !locked_admit(Name,Requester);
+   lookupArtifact("order_queue",QueueId);
+   holdsClaim(Requester,HasClaim)[artifact_id(QueueId)];
+   hasRole(Requester,order_builder,Already)[artifact_id(LedgerId)];
+   if (HasClaim == true & Already == false) {
+      !locked_admit(Requester,Requester);
    } else {
-      .print("Admission of ",Name," denied (requested by ",Requester,")");
-      .send(Requester,tell,admission_denied(Name));
+      .print("Admission of ",Requester," denied (order claimed: ",HasClaim,", already order_builder: ",Already,")");
+      .send(Requester,tell,admission_denied(Requester));
    }.
 
--!admit(Name)[source(Requester)] <-
-   .print("Admission of ",Name," failed");
-   .send(Requester,tell,admission_denied(Name)).
+-!admit_worker[source(Requester)] <-
+   .print("Admission of ",Requester," failed");
+   .send(Requester,tell,admission_denied(Requester)).
+
+// A skateboard agent that could not start its order gives the role back (otherwise nobody would ever take it back: only a
+// finished order does that). Refused while the agent still owns an unfinished order: it needs the role to finish it.
++!release_worker[source(Requester)] <-
+   ?ledger_id(LedgerId);
+   hasRole(Requester,order_builder,Has)[artifact_id(LedgerId)];
+   ownsOpenOrder(Requester,Open)[artifact_id(LedgerId)];
+   if (Has == true & Open == false) {
+      .print(Requester," gives order_builder back (no unfinished order)");
+      !locked_revoke(Requester);
+   }.
+
+-!release_worker[source(Requester)] <-
+   .print("Could not take order_builder back from ",Requester).
 
 // The skateboard adopts its role itself and that must never overlap with another change of the group
 // authorise, ask, and wait until the role is really held.
@@ -118,11 +142,11 @@ staff([agent(quality_control, quality_inspector),
    .concat("play(",Agent,",",Role,",",Group,")",Fact);
    removeFact(Fact)[artifact_id(NormId)].
 
-// Started by twin_runner once the factory artifacts exist.
+// The factory artifacts exist before any agent starts (the .jcm declares them): listen to them.
 +!watch_factory <-
    lookupArtifact("finished_storage",FinishedId);
    focus(FinishedId);
-   lookupArtifact("empty_storage",EmptyId);
+   lookupArtifact("storage_rack",EmptyId);
    focus(EmptyId);
    !!sweep_loop.
 
@@ -132,8 +156,20 @@ staff([agent(quality_control, quality_inspector),
    ?ledger_id(LedgerId);
    orderOwner(OrderId,Owner)[artifact_id(LedgerId)];
    if (Owner \== "") {
+      !forget_scheme_of(OrderId);
       !locked_revoke(Owner);
    }.
+   
+// Before the builder's role is taken away, the group stops informing THIS order's scheme of role changes. The scheme still has
+// the builder committed to mBuild: it would reject every later update of the group's players (mission_permission), once for
+// each role change of any other skateboard, until the scheme is destroyed. (locked_destroy does the same, a little later.)
++!forget_scheme_of(OrderId) : scheme_order(Sch,OrderId) <-
+   !take_lock;
+   ?group_id(GroupId);
+   forgetScheme(Sch)[artifact_id(GroupId)];
+   -scheme_lock.
++!forget_scheme_of(_) <- true.
+-!forget_scheme_of(_) <- -scheme_lock.
 
 // evictRole changes the group too: same mutex as admissions and scheme setup
 +!locked_revoke(Owner) <-
@@ -210,7 +246,17 @@ staff([agent(quality_control, quality_inspector),
 +goalState(Sch,fulfil_order,_,_,satisfied)[artifact_id(_)] : scheme_order(Sch,OrderId) <-
    .wait(500);
    -scheme_order(Sch,OrderId);
-   !locked_destroy(Sch).
+   !locked_destroy(Sch);
+   !!forget_order_later(OrderId).
+
+// closed/reported/scheme_builder_fact were kept for ever (several beliefs per order). They are only needed until both obligation
+// windows are over (build: 120 s after the scheme opened, inspect: 30 s after build), so they go once that is surely the case.
++!forget_order_later(OrderId) <-
+   jia.scaled_ms(155000,Ms);
+   .wait(Ms);
+   .abolish(closed(OrderId,_));
+   .abolish(reported(_,OrderId,_));
+   .abolish(scheme_builder_fact(OrderId,_)).
 
 // A destroyed scheme must also be dropped from the group: addScheme made it one of the group's observers and destroyScheme
 // alone leaves it there. Left in, the group's list of schemes grows with every order ever made and each adoptRole/evictRole
@@ -247,3 +293,6 @@ staff([agent(quality_control, quality_inspector),
       .wait(3000);
       sweepAuthorisations(_)[artifact_id(LedgerId)];
    }.
+
+// JaCaMo joins the agent to the workspace the .jcm declares with the plans of this template.
+{ include("$jacamoJar/templates/common-cartago.asl") }

@@ -10,7 +10,7 @@ for (( i=1; i<=$1; i++ )); do
         # Repeat until the simulation does not present failure
         while true; do
                 # Run and throw stderr away
-                ./gradlew -q 2>&-
+                ./gradlew -q -Pconf="$conf" 2>&-
 
                 if grep -q fail $log_file; then
                         rm $log_file

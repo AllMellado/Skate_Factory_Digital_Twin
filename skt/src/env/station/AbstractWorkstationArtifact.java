@@ -18,15 +18,15 @@ import java.util.concurrent.LinkedBlockingQueue;
 
 public abstract class AbstractWorkstationArtifact extends Artifact {
 
-    protected static final String[] COLORS = {"White", "Blue", "Green", "Orange"};
+    protected static final String[] COLORS = SimulationConfig.get().orderColors().toArray(new String[0]);
     protected volatile Random rnd = new Random();
 
     /** Seeded runs: draw from a source that depends only on (purpose, station, order, pass), not on thread timing. */
     protected void reseed(String purpose, int orderId) {
         if (!FactoryConfig.SEEDED) return;
-        JSONObject o = FactoryState.INSTANCE.orders.get(orderId);
-        int pass = o == null ? 0 : o.getJSONArray("production_logs").length();
-        rnd = FactoryConfig.rng(purpose, instanceLabel(), o == null ? orderId : o.optString("order_ref", String.valueOf(orderId)), pass);
+        SkateArtifact skate = FactoryState.INSTANCE.skate(orderId);
+        int pass = skate == null ? 0 : skate.logCount();
+        rnd = FactoryConfig.rng(purpose, instanceLabel(), skate == null ? orderId : skate.orderRef(), pass);
     }
 
     private String instanceId;
@@ -165,6 +165,10 @@ public abstract class AbstractWorkstationArtifact extends Artifact {
     }
 
     protected void setup(String instanceId, int capacity) {
+        // This station's line in config/factory.conf ("station trunks_a proc_time(..) ..."), found by the NAME OF THIS ARTIFACT.
+        // A setting the line leaves out keeps the default of the class.
+        java.util.Map<String, double[]> conf = SimulationConfig.get().station(getId().getName());
+        if (conf.containsKey("capacity")) capacity = (int) conf.get("capacity")[0];
         this.instanceId = instanceId;
         this.capacity = Math.max(1, capacity);
         this.minMs = FactoryConfig.ms(defaultMinMs());
@@ -174,7 +178,9 @@ public abstract class AbstractWorkstationArtifact extends Artifact {
         this.requirementPassRate = defaultRequirementPassRate();
         this.enterDwellMs = defaultEnterDwellMs();
         this.exitDwellMs = defaultExitDwellMs();
+        applySettings(conf);
         FactoryState.INSTANCE.registerStation(instanceLabel(), this);
+        StationRegistry.register(stationName(), getId().getName());     // the agents find the instances of a type here
         for (int i = 1; i <= this.capacity; i++) {
             String tableId = instanceLabel() + " #" + i;
             Thread t = new Thread(() -> workerLoop(tableId), "station-worker-" + tableId);
@@ -185,23 +191,42 @@ public abstract class AbstractWorkstationArtifact extends Artifact {
         log(stationName() + " ready (capacity " + this.capacity + ")");
     }
 
-    @OPERATION void setProcessingTimeBounds(int minMs, int maxMs) { this.minMs = FactoryConfig.ms(minMs); this.maxMs = FactoryConfig.ms(maxMs); }
-    @OPERATION void setFaultProbability(double p) { this.faultProbability = p; }
-    @OPERATION void setRequirementPassRate(double p) { this.requirementPassRate = p; }
-    @OPERATION void setEnergyCost(double v) { this.energyCostValue = v; }
-    @OPERATION void setDegradationChance(double p) { this.degradationChance = p; }
-    @OPERATION void setEnterDwellMs(int ms) { this.enterDwellMs = ms; }
-    @OPERATION void setExitDwellMs(int ms) { this.exitDwellMs = ms; }
+    /** The numbers of this station's line of config/factory.conf (all in factory ms where they are times). */
+    private void applySettings(java.util.Map<String, double[]> conf) {
+        double[] v;
+        if ((v = conf.get("proc_time")) != null) { minMs = FactoryConfig.ms((int) v[0]); maxMs = FactoryConfig.ms((int) v[1]); }
+        if ((v = conf.get("energy")) != null) energyCostValue = v[0];
+        if ((v = conf.get("fault")) != null) faultProbability = v[0];
+        if ((v = conf.get("req_pass")) != null) requirementPassRate = v[0];
+        if ((v = conf.get("degrade")) != null) degradationChance = v[0];
+        if ((v = conf.get("enter_dwell")) != null) enterDwellMs = FactoryConfig.ms((int) v[0]);
+        if ((v = conf.get("exit_dwell")) != null) exitDwellMs = FactoryConfig.ms((int) v[0]);
+    }
+
+    // Tuning at run time: needs set_policy (org_manager, quality_inspector), so a skate_handler cannot make a station perfect.
+    private boolean tuningDenied(String op) {
+        String d = OrgLedger.INSTANCE.check(getCurrentOpAgentId().getAgentName(), OrgLedger.SET_POLICY, instanceLabel() + "." + op);
+        if (d != null) { failed(d); return true; }
+        return false;
+    }
+    @OPERATION void setProcessingTimeBounds(int minMs, int maxMs) { if (!tuningDenied("setProcessingTimeBounds")) { this.minMs = FactoryConfig.ms(minMs); this.maxMs = FactoryConfig.ms(maxMs); } }
+    @OPERATION void setFaultProbability(double p) { if (!tuningDenied("setFaultProbability")) this.faultProbability = p; }
+    @OPERATION void setRequirementPassRate(double p) { if (!tuningDenied("setRequirementPassRate")) this.requirementPassRate = p; }
+    @OPERATION void setEnergyCost(double v) { if (!tuningDenied("setEnergyCost")) this.energyCostValue = v; }
+    @OPERATION void setDegradationChance(double p) { if (!tuningDenied("setDegradationChance")) this.degradationChance = p; }
+    @OPERATION void setEnterDwellMs(int ms) { if (!tuningDenied("setEnterDwellMs")) this.enterDwellMs = ms; }
+    @OPERATION void setExitDwellMs(int ms) { if (!tuningDenied("setExitDwellMs")) this.exitDwellMs = ms; }
 
     @OPERATION
     void enter(int orderId, String speed) {
         String denied = OrgLedger.INSTANCE.check(getCurrentOpAgentId().getAgentName(), OrgLedger.ENTER_STATION, orderId,
                 instanceLabel() + ".enter");
         if (denied != null) { failed(denied); return; }
+        SkateArtifact skate = FactoryState.INSTANCE.skate(orderId);
+        if (skate == null) { failed("no_such_order:" + orderId); return; }
         enqueuedAt.put(orderId, System.currentTimeMillis());
-        JSONObject order = FactoryState.INSTANCE.orders.get(orderId);
-        if (order == null) { failed("no_such_order:" + orderId); return; }
-        boolean isFirst = order.getJSONArray("production_logs").length() == 0;
+        skate.clearTransit();                              // the skate has arrived from the conveyor
+        boolean isFirst = skate.logCount() == 0;
         boolean fast = "fast".equals(speed);
         queue.offer(new StationRequest(orderId, isFirst, fast));
         signal("station_queued", stationName(), orderId, queue.size());
@@ -321,23 +346,14 @@ public abstract class AbstractWorkstationArtifact extends Artifact {
     void doOccupied(String tableId, int orderId) {
         reseed("degr", orderId);
         updateDegradation();
-        JSONObject order = FactoryState.INSTANCE.orders.get(orderId);
-        if (order == null) return;
+        SkateArtifact skate = FactoryState.INSTANCE.skate(orderId);
+        if (skate == null) return;
         tableOccupant.put(tableId, orderId);
-        String prevStatus = order.getString("station_status");
-
 
         long waitMs = System.currentTimeMillis() - enqueuedAt.getOrDefault(orderId, System.currentTimeMillis());
         enqueuedAt.remove(orderId);
-        JSONObject startPayload = new JSONObject();
-        startPayload.put("queue_wait_ms", waitMs);
-        startPayload.put("table_id", tableId);
-        startPayload.put("instance", instanceId);
-        FactoryState.INSTANCE.appendLog(orderId, stationName(), prevStatus, "IN_PROGRESS", "Assembly started", startPayload);
-
-        order.put("station_status", "IN_PROGRESS");
-        order.put("current_station", stationName());
-        order.put("current_table", tableId);
+        // the skate artifact logs the start and records where the skate is now
+        skate.stationStarted(stationName(), tableId, instanceId, waitMs);
         tablePhase.put(tableId, "processing");
         signal("station_started", stationName(), tableId, orderId);
         FactoryState.INSTANCE.appendEvent(new JSONObject()
@@ -349,18 +365,18 @@ public abstract class AbstractWorkstationArtifact extends Artifact {
 
     @INTERNAL_OPERATION
     void doDone(int orderId, boolean isFirst, boolean fast) {
-        JSONObject order = FactoryState.INSTANCE.orders.get(orderId);
-        if (order == null) return;
+        SkateArtifact skate = FactoryState.INSTANCE.skate(orderId);
+        if (skate == null) return;
 
         reseed("res", orderId);
-        JSONObject payload = computeResult(order, isFirst, fast);
+        JSONObject payload = computeResult(skate.snapshot(), isFirst, fast);
         payload.put("energy_used", Math.round(currentEnergyCost(fast) * 10) / 10.0);
         payload.put("instance", instanceId);
         payload.put("speed", fast ? "fast" : "slow");
         boolean requirementMet = payload.optBoolean("requirement_met", true);
 
-        FactoryState.INSTANCE.appendLog(orderId, stationName(), "IN_PROGRESS", "COMPLETED", "Assembly completed", payload);
-        order.put("station_status", "PENDING");
+        // the skate artifact logs the pass and takes over what this station did to the skate (part, values, energy)
+        skate.stationCompleted(stationName(), payload);
         signal("station_done", stationName(), orderId, payload.get("torque_applied"), payload.get("color_applied"), requirementMet, payload.get("energy_used"));
     }
 

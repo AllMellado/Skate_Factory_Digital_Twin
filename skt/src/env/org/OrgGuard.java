@@ -44,9 +44,14 @@ public final class OrgGuard {
      */
     public static String checkGoal(String agent, String scheme, String goal) {
         if (!"build".equals(goal)) return null;
-        int id;
-        try { id = Integer.parseInt(scheme.substring(scheme.indexOf('_') + 1)); } catch (RuntimeException e) { return null; }
-        return Regulation.INSTANCE.guardCompletion(agent, id, "SchemeBoard.goalAchieved(build)");
+        int id = orderOfScheme(scheme);
+        if (id < 0) return null;
+        return null;
+    }
+
+    /** The order of a scheme named "order_<id>" (org_manager names them so), -1 for any other name. */
+    static int orderOfScheme(String scheme) {
+        try { return Integer.parseInt(scheme.substring(scheme.indexOf('_') + 1)); } catch (RuntimeException e) { return -1; }
     }
 
     public static String checkAdmin(String agent, String op) {
@@ -56,8 +61,7 @@ public final class OrgGuard {
     public static String checkCommit(String agent, String scheme, String mission) {
         String where = "SchemeBoard.commitMission(" + scheme + "," + mission + ")";
         if ("mBuild".equals(mission)) {
-            int id; try { id = Integer.parseInt(scheme.substring(scheme.indexOf('_') + 1)); } catch (RuntimeException e) { id = -1; }
-            return OrgLedger.INSTANCE.check(agent, OrgLedger.START_ORDER, id, where);
+            return OrgLedger.INSTANCE.check(agent, OrgLedger.START_ORDER, orderOfScheme(scheme), where);
         }
         if ("mInspect".equals(mission)) return OrgLedger.INSTANCE.check(agent, OrgLedger.ASSERT_NORM_FACT, -1, where);
         return OrgLedger.INSTANCE.deny(agent, "commit_mission", where, "unknown_mission");

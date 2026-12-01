@@ -14,7 +14,7 @@ import java.util.concurrent.ConcurrentHashMap;
  *   - a prior focus profile (tight deadline -> time, low price -> energy, high price -> quality),
  * and, in mode "learned", adapt the profile per customer from the outcomes of their earlier orders.
  *
- * Modes (-Dskt.profile=): random | static | derived | learned (default)
+ * Modes (config/factory.conf "profile", or -Dskt.profile=): random | static | derived | learned (default)
  *   random   no profile is supplied; the agent draws a preset (original behaviour)
  *   static   balanced for everyone
  *   derived  prior from price and deadline
@@ -47,10 +47,10 @@ public final class CustomerModel {
     private static final Map<String, double[]> THETA = new ConcurrentHashMap<>();
     private static final Map<String, Integer> SEEN = new ConcurrentHashMap<>();
 
-    /** Weights for a new order; all zeros means "no profile, let the agent draw one". */
     /** Customer identity: the part before an optional '#reference' (customer#ref names one order of a customer). */
     public static String identity(String customer) { int i = customer.indexOf('#'); return i < 0 ? customer : customer.substring(0, i); }
 
+    /** Weights for a new order; all zeros means "no profile, let the agent draw one". */
     public static double[] weights(String customer, double price, double deadlineRealMs) {
         customer = identity(customer);
         switch (MODE) {
@@ -82,26 +82,16 @@ public final class CustomerModel {
         return out;
     }
 
-    /** What happened to a finished order against what its customer asked for. */
+    /**
+     * What happened to a finished order against what its customer asked for. Energy and content come from the skate's own
+     * record (SkateArtifact.stationCompleted), so the outcome, the work-order summary and the GUI use one judgement.
+     */
     public static JSONObject evaluate(JSONObject order, long cycleMs) {
-        JSONArray logs = order.getJSONArray("production_logs");
-        java.util.List<JSONObject> done = new java.util.ArrayList<>();
-        for (int i = 0; i < logs.length(); i++) {
-            JSONObject l = logs.getJSONObject(i);
-            if ("COMPLETED".equals(l.optString("new_status"))) done.add(l);
-        }
-        double energy = 0; boolean contentOk = true; int pass = 0;
-        for (JSONObject l : done) {
-            JSONObject p = l.getJSONObject("data_payload");
-            energy += p.optDouble("energy_used", 0);
-            pass++;
-            String expected = pass == 1 ? order.getString("wheel_color_front") : order.getString("wheel_color_rear");
-            if (p.optInt("torque_applied", -1) != order.getInt("torque_setting") || !expected.equals(p.optString("color_applied"))) contentOk = false;
-        }
+        double energy = order.optDouble("energy_used", 0);
         double budget = order.optDouble("energy_budget", 1e9);
         return new JSONObject().put("cycle_ms", cycleMs).put("energy_used", Math.round(energy * 10) / 10.0)
                 .put("deadline_ok", cycleMs <= order.optLong("deadline_ms", Long.MAX_VALUE))
-                .put("energy_ok", energy <= budget).put("content_ok", contentOk);
+                .put("energy_ok", energy <= budget).put("content_ok", order.optBoolean("content_ok", true));
     }
 
     private static double clip(double x, double lo, double hi) { return Math.max(lo, Math.min(hi, x)); }

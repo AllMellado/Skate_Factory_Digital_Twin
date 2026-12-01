@@ -60,10 +60,14 @@ sourceSets {
 	}
 }
 
+// gradle run                             runs the simulation of config/factory.conf
+// gradle run -Pconf=config/other.conf    runs another simulation file
+// gradle run -Pdry                       checks the file and prints the .jcm it makes, without running it
 task run (type: JavaExec, dependsOn: 'classes') {
-	description 'runs the application'
-	main = 'jacamo.infra.JaCaMoLauncher'
-	args 'skt.jcm'
+	description 'runs the simulation of a config file'
+	mainClass = 'skt.SimulationLauncher'
+	args project.findProperty('conf') ?: 'config/factory.conf'
+	if (project.findProperty('dry') != null) args '--dry'
 	classpath sourceSets.main.runtimeClasspath
 	enableAssertions=true
 }

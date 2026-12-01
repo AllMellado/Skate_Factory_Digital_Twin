@@ -28,7 +28,7 @@ import java.util.regex.Pattern;
  *
  * This class only validates and queues. The order_intake agent drains the queue
  * through OrderGateway, so a web order goes through exactly the same admission
- * (role assignment) as an order from skate_creator.
+ * (role assignment) as an order from order_creator.
  *
  * Config (environment variables):
  *   SKT_API_KEY         if set, POST needs header X-Api-Key with this value
@@ -36,9 +36,9 @@ import java.util.regex.Pattern;
  */
 final class WebOrderApi {
 
-    // Keep in sync with colors/torque_options in skateboard.asl.
-    static final List<String> COLORS = List.of("White", "Blue", "Green", "Orange");
-    static final List<Integer> TORQUES = List.of(20, 30, 40, 50, 60, 70, 80, 90);
+    // Keep in sync with colors/torque_options in skate_handler.asl.
+    static final List<String> COLORS = SimulationConfig.get().orderColors();       // the same options as the random orders
+    static final List<Integer> TORQUES = SimulationConfig.get().orderTorques();
     static final int MIN_DEADLINE_MS = FactoryConfig.ms(10_000), MAX_DEADLINE_MS = FactoryConfig.ms(120_000), DEFAULT_DEADLINE_MS = FactoryConfig.ms(60_000);
     static final int MAX_PENDING = 200, MAX_BODY_BYTES = 4096, MAX_TICKETS_KEPT = 5000;
     static final List<String> FOCUS_PRESETS = List.of("balanced", "time", "energy", "quality");
@@ -59,6 +59,7 @@ final class WebOrderApi {
         final String id, customer;
         final long createdAt = System.currentTimeMillis();
         volatile String agent, rejected;
+        volatile Integer orderId;    
         Ticket(String id, String customer) { this.id = id; this.customer = customer; }
     }
 
@@ -238,20 +239,20 @@ final class WebOrderApi {
         JSONObject out = new JSONObject().put("ticket", t.id).put("customer", t.customer);
         if (t.rejected != null) {
             out.put("status", "rejected").put("reason", t.rejected);
+        } else if (t.orderId != null) {
+            // an agent builds many orders one after another, so the ticket follows its order, not its agent
+            JSONObject order = FactoryState.INSTANCE.orders.get(t.orderId);
+            out.put("status", "in_production").put("order_id", t.orderId).put("agent", t.agent);
+            if (order != null) {
+                boolean done = !order.isNull("finished_at");
+                out.put("status", done ? "finished" : "in_production")
+                   .put("current_station", order.opt("current_station"))
+                   .put("finished_at", order.opt("finished_at"));
+            }
         } else if (t.agent == null) {
             out.put("status", "queued");
         } else {
             out.put("status", "admitted").put("agent", t.agent);
-            for (JSONObject order : FactoryState.INSTANCE.orders.values()) {
-                if (t.agent.equals(order.optString("owner_agent", ""))) {
-                    boolean done = !order.isNull("finished_at");
-                    out.put("status", done ? "finished" : "in_production")
-                       .put("order_id", order.getInt("id"))
-                       .put("current_station", order.opt("current_station"))
-                       .put("finished_at", order.opt("finished_at"));
-                    break;
-                }
-            }
         }
         send(ex, 200, out);
     }

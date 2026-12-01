@@ -43,6 +43,14 @@ public class FactoryOrg extends Artifact {
         out.set(OrgLedger.INSTANCE.hasRole(agent, role));
     }
 
+    /** Does this agent own an order that is not finished? (then it still needs its order_builder role) */
+    @OPERATION
+    void ownsOpenOrder(String agent, OpFeedbackParam<Boolean> out) {
+        boolean open = false;
+        for (SkateArtifact skate : FactoryState.INSTANCE.skates.values()) if (skate.isOpenFor(agent)) { open = true; break; }
+        out.set(open);
+    }
+
     /** Which agent owns an order (the skateboard agent that built it), "" if unknown. */
     @OPERATION
     void orderOwner(int orderId, OpFeedbackParam<String> out) {

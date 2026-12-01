@@ -1,16 +1,20 @@
-// order_intake: turns web orders (queued by the HTTP API) into skateboard agents.
-// Same path as skate_creator: create the agent, tell it its order, and ask
-// org_manager to admit it. The agent only starts once the manager has given it
-// the order_builder role.
+// order_intake: turns web orders (queued by the HTTP API) into orders of the order queue.
+// It derives the focus profile and puts the order in order_queue; a free skateboard agent of the pool takes it from there
+// (the agent claims it, org_manager gives it the order_builder role for it, it makes the skate artifact).
 // Needs role intake_clerk (given by org_manager).
 
 { include("org_member.asl") }
 
-next_agent_seq(1).
-
+// Started by the goal in the .jcm. start_delay_ms ("order_start_delay" in config/factory.conf) lets quality_control finish
+// starting before the first web order can be queued: it must be listening when the order is announced.
 +!start <-
+   !await_org;
+   ?start_delay_ms(Delay);
+   .wait(Delay);
    lookupArtifact("order_gateway",GwId);
    +gateway_id(GwId);
+   lookupArtifact("order_queue",QueueId);
+   +queue_id(QueueId);
    .print("Order intake online - waiting for web orders");
    !serve.
 
@@ -34,20 +38,10 @@ next_agent_seq(1).
    advise(Customer,Price,Deadline,Wt1,We1,Wq1,_)[artifact_id(AdvId)].
 
 +!handle_web_order(Ticket,Customer,Front,Rear,Torque,Deadline,Wt0,We0,Wq0,Price) <-
-   ?gateway_id(GwId);
+   ?queue_id(QueueId);
    !profile_for(Customer,Price,Deadline,Wt0,We0,Wq0,Wt,We,Wq);
-   ?next_agent_seq(N);
-   N1 = N + 1;
-   -+next_agent_seq(N1);
-   .concat("web_skateboard",N,Name);
-   .print("Web order ",Ticket," from ",Customer," -> ",Name);
-   .create_agent(Name,"skateboard.asl");
-   .send(Name,tell,order_mode(given(Customer,Front,Rear,Torque,Deadline,Price,focus(Wt,We,Wq))));
-   registerTicketAgent(Ticket,Name)[artifact_id(GwId)];
-   +ticket_of(Name,Ticket);
-   .send(org_manager,achieve,admit(Name)).
+   .print("Web order ",Ticket," from ",Customer," -> order queue");
+   submitOrder(Customer,Front,Rear,Torque,Deadline,Wt,We,Wq,Price,"web",Ticket)[artifact_id(QueueId)].
 
-+admission_denied(Name)[source(org_manager)] : ticket_of(Name,Ticket) <-
-   ?gateway_id(GwId);
-   rejectTicket(Ticket,"admission_denied")[artifact_id(GwId)];
-   .print("Ticket ",Ticket," rejected: admission of ",Name," denied").
+// JaCaMo joins the agent to the workspace the .jcm declares with the plans of this template.
+{ include("$jacamoJar/templates/common-cartago.asl") }

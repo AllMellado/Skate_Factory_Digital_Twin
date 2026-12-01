@@ -39,6 +39,7 @@ final class OrgLedger {
     static final String ASSIGN_ROLE       = "assign_role";
     static final String REQUEST_ADMISSION = "request_admission";
     static final String TAKE_WEB_ORDER    = "take_web_order";
+    static final String SUBMIT_ORDER      = "submit_order";
     static final String START_ORDER       = "start_order";
     static final String ENTER_STATION     = "enter_station";
     static final String EXIT_STATION      = "exit_station";
@@ -48,12 +49,13 @@ final class OrgLedger {
     static final String COMMIT_MISSION    = "commit_mission";
     static final String AMEND_REGULATION  = "amend_regulation";
     static final String APPLY_SANCTION    = "apply_sanction";
+    static final String SET_POLICY        = "set_policy";       // change quality_policy values and station parameters
 
     private static final Map<String, Set<String>> PERMISSIONS = Map.of(
-            ORG_MANAGER,       Set.of(ASSIGN_ROLE, ASSERT_ORG_FACT),
-            INTAKE_CLERK,      Set.of(REQUEST_ADMISSION, TAKE_WEB_ORDER),
+            ORG_MANAGER,       Set.of(ASSIGN_ROLE, ASSERT_ORG_FACT, SET_POLICY),
+            INTAKE_CLERK,      Set.of(REQUEST_ADMISSION, TAKE_WEB_ORDER, SUBMIT_ORDER),
             ORDER_BUILDER,     Set.of(START_ORDER, ENTER_STATION, EXIT_STATION, FINISH_ORDER, COMMIT_MISSION),
-            QUALITY_INSPECTOR, Set.of(ASSERT_NORM_FACT, COMMIT_MISSION, APPLY_SANCTION),
+            QUALITY_INSPECTOR, Set.of(ASSERT_NORM_FACT, COMMIT_MISSION, APPLY_SANCTION, SET_POLICY),
             REGULATOR,         Set.of(AMEND_REGULATION));
 
     static boolean isAssignable(String role) { return PERMISSIONS.containsKey(role) && !ORG_MANAGER.equals(role); }
@@ -86,7 +88,7 @@ final class OrgLedger {
     boolean isBootstrapManager(String agent) { return bootstrapping && agent != null && agent.equals(manager); }
 
     // ---- audit trail ---------------------------------------------------------
-    void log(String type, String agent, String role) {
+    synchronized void log(String type, String agent, String role) {     // synchronized: seq numbers must not repeat
         JSONObject e = new JSONObject().put("seq", trail.size() + 1).put("t", System.currentTimeMillis())
                 .put("type", type).put("agent", agent).put("role", role);
         trail.add(e);
@@ -134,9 +136,13 @@ final class OrgLedger {
         return false;
     }
     static String roleFor(String permission) {
-        for (Map.Entry<String, Set<String>> e : PERMISSIONS.entrySet()) if (e.getValue().contains(permission)) return e.getKey();
-        return "unknown";
+        Set<String> holders = new TreeSet<>();
+        for (Map.Entry<String, Set<String>> e : PERMISSIONS.entrySet()) if (e.getValue().contains(permission)) holders.add(e.getKey());
+        return holders.isEmpty() ? "unknown" : String.join("|", holders);
     }
+
+    /** Gate for operations that need a permission but no particular order: null when allowed, otherwise the (audited) reason. */
+    String check(String agent, String permission, String where) { return check(agent, permission, -1, where); }
 
     /** Gate used by artifacts: null when allowed, otherwise the failure reason (denial is audited). */
     String check(String agent, String permission, int orderId, String where) {

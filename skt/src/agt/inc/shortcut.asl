@@ -3,7 +3,7 @@
 // machinery the skateboard already uses to choose stations:
 //
 //   gain    = cost of the best way to finish WITH the station  -  cost of finishing WITHOUT it
-//             (weighted deadline / energy / content risk + soft cost, from skateboard.asl and skate_focus.asl)
+//             (weighted deadline / energy / content risk + soft cost, from skate_handler.asl and skate_focus.asl)
 //   penalty = fine(n_complete_assembly) published by the regulation board (QC inspects every order)
 //   skip    iff gain > penalty
 //
@@ -74,13 +74,19 @@ skippable("Optional").
    lookupArtifact(SchName,SchId);
    .print("SHORTCUT: declaring the order built without all stations");
    goalAchieved(build)[artifact_id(SchId)];
+   !inspect_order;                  // the quality control box (skate_handler.asl): quality_control inspects the skate there
+   !ride("Finished");               // skate_handler.asl: the skate rides the conveyor to the Finished box first
    finishOrder(OrderId)[artifact_id(FinishedId)];
-   -shortcut_pending.
+   -shortcut_pending;
+   !!order_complete.
 +!finish_order <-
    ?order_id(OrderId);
    ?finished_id(FinishedId);
    !achieve_goal(OrderId,build);
-   finishOrder(OrderId)[artifact_id(FinishedId)].
+   !inspect_order;                  // the quality control box (skate_handler.asl): quality_control inspects the skate there
+   !ride("Finished");               // skate_handler.asl: the skate rides the conveyor to the Finished box first
+   finishOrder(OrderId)[artifact_id(FinishedId)];
+   !!order_complete.
 
 -!finish_order[error_msg(M)] : shortcut_pending <-
    -shortcut_pending;

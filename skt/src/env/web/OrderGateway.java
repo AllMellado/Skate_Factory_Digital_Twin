@@ -29,20 +29,4 @@ public class OrderGateway extends Artifact {
         torque.set(o.torque); deadlineMs.set(o.deadlineMs);
         wTime.set(o.wTime); wEnergy.set(o.wEnergy); wQuality.set(o.wQuality); price.set(o.price);
     }
-
-    @OPERATION
-    void registerTicketAgent(String ticket, String agent) {
-        String denied = OrgLedger.INSTANCE.check(caller(), OrgLedger.TAKE_WEB_ORDER, -1, "OrderGateway.registerTicketAgent");
-        if (denied != null) { failed(denied); return; }
-        WebOrderApi.Ticket t = WebOrderApi.TICKETS.get(ticket);
-        if (t != null) t.agent = agent;
-    }
-
-    @OPERATION
-    void rejectTicket(String ticket, String reason) {
-        String denied = OrgLedger.INSTANCE.check(caller(), OrgLedger.TAKE_WEB_ORDER, -1, "OrderGateway.rejectTicket");
-        if (denied != null) { failed(denied); return; }
-        WebOrderApi.Ticket t = WebOrderApi.TICKETS.get(ticket);
-        if (t != null) t.rejected = reason;
-    }
 }

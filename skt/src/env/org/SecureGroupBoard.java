@@ -99,7 +99,16 @@ public class SecureGroupBoard extends GroupBoard {
     public void evictRole(String agent, String role) throws Exception {
         if (denied("evictRole")) return;
         boolean had = orgState.hasPlayer(agent, role);
-        leaveRoleWithoutVerify(agent, role, true);
+        if (had) {
+            // Same two steps as the stock leaveRole / agKilled: take the player out of the group's state, THEN drop its
+            // play(...) belief. leaveRoleWithoutVerify alone only does the second one, so the group kept listing the agent
+            // as a player (hasRole stayed true) although the ledger had already withdrawn the role. Norms are not
+            // verified on purpose: an eviction must never be refused. A skateboard agent that serves many orders adopts
+            // order_builder again and again, so a role left behind here made it wait for ever for the next order.
+            boolean oldStatus = isWellFormed();
+            orgState.removePlayer(agent, role);
+            leaveRoleWithoutVerify(agent, role, oldStatus);
+        }
         if (had && !orgState.hasPlayer(agent, role)) OrgGuard.confirmLeft(agent, role, true);
     }
 
