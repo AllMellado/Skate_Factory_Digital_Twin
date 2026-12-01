@@ -9,14 +9,15 @@
   <h1>Skate Factory Digital-Twin</h1>
   <div class="floor-controls">
     <label><input type="checkbox" id="opt-lines" checked> Travel lines</label>
-    <label>Animation
+    <label title="The thin arrows of the short moves inside a station block (the belt arrows stay)"><input type="checkbox" id="opt-jumps" checked> Small travel lines</label>
+    <label title="How fast the conveyor of the factory runs (the next ride uses it)">Belt speed
       <select id="opt-speed">
         <option value="slow">Slow</option>
         <option value="normal">Normal</option>
         <option value="fast">Fast</option>
       </select>
     </label>
-    <span class="hint">Hover a skate to see its whole route</span>
+    <span class="hint">Hover a skate to see its whole route; click a finished one to see its details</span>
   </div>
   <div id="stations"></div>
 

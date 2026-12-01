@@ -201,17 +201,17 @@ function dashboardCharts(m, orders, stationsInfo) {
       { name: "Average", color: "#eaeaea", kind: "line", pts: runningMean(recs, r => r.energy) },
       { name: "Avg budget", color: "#e6c95c", kind: "line", dash: true, pts: runningMean(recs, r => r.budget) },
       { name: "Each order", color: "#7ee08a", kind: "dots", pts: dots(recs, r => r.energy) }] }),
-    chartCard({ ...base, title: "Throughput and orders in production", yFmt: v => String(Math.round(v)), minMax: 4, series: [
-      { name: "Finished (total)", color: "#7ee08a", kind: "step", pts: fin },
-      { name: "In production", color: "#ff9d5c", kind: "step", pts: wipPts }] }),
+    // chartCard({ ...base, title: "Throughput and orders in production", yFmt: v => String(Math.round(v)), minMax: 4, series: [
+    //   { name: "Finished (total)", color: "#7ee08a", kind: "step", pts: fin },
+    //   { name: "In production", color: "#ff9d5c", kind: "step", pts: wipPts }] }),
     chartCard({ ...base, title: "Average time spent waiting in queues (s)", yFmt: num1, series: [
       { name: "Average", color: "#eaeaea", kind: "line", pts: runningMean(recs, r => r.waitMs / 1000) },
       { name: "Each order", color: "#c58af9", kind: "dots", pts: dots(recs, r => r.waitMs / 1000) }] }),
     chartCard({ ...base, title: "Station utilisation (share of time busy)", yFmt: v => Math.round(v) + "%", fixedMax: 100,
       note: "Rolling window; a type at 100% is the bottleneck.", series: utilisationSeries(orders, stationsInfo, x0, x1) }),
-    chartCard({ ...base, title: "Faults and fast mode (share of station passes, cumulative)", yFmt: v => Math.round(v) + "%", fixedMax: 100, series: [
-      { name: "Faulty passes", color: "#ff8080", kind: "line", markers: true, pts: ratio(r => r.faults) },
-      { name: "Fast-mode passes", color: "#4a90d9", kind: "line", markers: true, pts: ratio(r => r.fast) }] }),
+    // chartCard({ ...base, title: "Faults and fast mode (share of station passes, cumulative)", yFmt: v => Math.round(v) + "%", fixedMax: 100, series: [
+    //   { name: "Faulty passes", color: "#ff8080", kind: "line", markers: true, pts: ratio(r => r.faults) },
+    //   { name: "Fast-mode passes", color: "#4a90d9", kind: "line", markers: true, pts: ratio(r => r.fast) }] }),
   ].join("");
 }
 

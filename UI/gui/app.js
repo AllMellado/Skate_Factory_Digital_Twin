@@ -13,6 +13,16 @@ async function fetchStations() {
   return res.json();
 }
 
+async function fetchBelt() {
+  const res = await fetch("/belt/");
+  return res.json();
+}
+
+async function fetchQueue() {
+  const res = await fetch("/queue/");
+  return res.json();
+}
+
 async function fetchPolicy() {
   const res = await fetch("/policy/");
   return res.json();
@@ -234,6 +244,8 @@ function pathTrail(order, stationsInfo) {
 
 function locationText(order, stationsInfo) {
   if (order.finished_at) return "Finished";
+  if (order.stage === "inspection" && !order.transit) return "In <b>quality control</b>";
+  if (order.transit && order.transit.to === "QualityControl") return "On the way to <b>quality control</b>";
   const { steps, live } = pathSteps(order, stationsInfo);
   if (live) {
     const label = stepLabel({ station: live.info.station, instance: live.info.instance });
@@ -242,7 +254,7 @@ function locationText(order, stationsInfo) {
     if (live.kind === "exit") return `Leaving <b>${label}</b> (${live.table.table})`;
     return `Processing at <b>${label}</b> (${live.table.table})`;
   }
-  return steps.length ? `Between stations (last: ${stepLabel(steps.at(-1))})` : "Not started";
+  return steps.length ? `Between stations (last: ${stepLabel(steps.at(-1))})` : "On the storage rack";
 }
 
 // function pathTrail(order) {
@@ -258,7 +270,12 @@ function locationText(order, stationsInfo) {
 // --- Skateboard visual ---
 
 const COLOR_MAP = { "White": "#e8e8e8", "Blue": "#4a90d9", "Green": "#5cb85c", "Orange": "#e8934a" };
-function wheelColor(name) { return COLOR_MAP[name] || "#ddd"; }
+// a colour of config/factory.conf without an entry above is drawn as the CSS colour of that name ("Red" -> red)
+function wheelColor(name) {
+  if (COLOR_MAP[name]) return COLOR_MAP[name];
+  const css = String(name || "").toLowerCase();
+  return typeof CSS !== "undefined" && CSS.supports && CSS.supports("color", css) ? css : "#ddd";
+}
 
 function deckFillFor(speedHint) {
   if (speedHint === "fast") return "#4a2f22";
@@ -307,6 +324,26 @@ function torqueGroup(order, has) {
   return `<circle cx="35" cy="30" r="5" fill="none" stroke="${color}" stroke-width="2"/><rect x="33" y="16" width="4" height="12" rx="1" fill="${color}"/>`;
 }
 
+// A skate on the storage rack before any order is written on it: grey, no number, no parts.
+function blankSkateSVG() {
+  const ghosts = Object.values(PART_DEFS).map(p => p.ghost).join("");
+  return `<svg viewBox="0 0 120 60" class="skate-svg blank">
+      <path d="M8 30 Q10 18 25 16 L95 16 Q110 18 112 30 Q110 42 95 44 L25 44 Q10 42 8 30 Z" fill="#55565b" stroke="#77787d" stroke-width="1.5"/>
+      ${ghosts}
+    </svg>`;
+}
+
+// A finished skate: the same white pill as an order in the queue. Its number is bright green (every norm kept) or bright red
+// (a violation), with a dot in the corner in the colour of the handler that built it.
+function finishedChipSVG(order) {
+  const id = String(order.id), size = id.length > 2 ? 20 : 25;
+  return `<svg viewBox="0 0 120 60" class="skate-svg finished-chip">
+      <rect class="chip-body" x="22" y="8" width="76" height="44" rx="22" fill="#fff" stroke="#c9c9cf" stroke-width="2"/>
+      <text x="60" y="31" font-size="${size}" font-weight="800" fill="${resultColor(order)}" text-anchor="middle" dominant-baseline="central">${id}</text>
+      <circle class="chip-dot" cx="94" cy="10" r="8" fill="${order.handler_color || NO_HANDLER_COLOR}" stroke="#1c1c1e" stroke-width="2"/>
+    </svg>`;
+}
+
 function skateboardSVG(order, speedHint) {
   //const gainedStations = visitedPath(order);
   const gainedStations = completedStations(order);
@@ -339,7 +376,8 @@ function skateboardSVG(order, speedHint) {
 
   return `
     <svg viewBox="0 0 120 60" class="skate-svg">
-      <path d="M8 30 Q10 18 25 16 L95 16 Q110 18 112 30 Q110 42 95 44 L25 44 Q10 42 8 30 Z" fill="${deckFillFor(speedHint)}" stroke="#666" stroke-width="1.5"/>
+      <path d="M8 30 Q10 18 25 16 L95 16 Q110 18 112 30 Q110 42 95 44 L25 44 Q10 42 8 30 Z" fill="${order.handler_color || deckFillFor(speedHint)}" stroke="#222" stroke-width="1.5"/>
+      ${speedHint === "fast" ? `<path d="M99 24 L105 30 L99 36 M93 24 L99 30 L93 36" fill="none" stroke="#111" stroke-width="2" opacity="0.7"/>` : ""}
       ${staticPartsHtml}
       ${wheelsHtml}
       ${torqueHtml}
@@ -350,25 +388,51 @@ function skateboardSVG(order, speedHint) {
 }
 
 function badge(status) {
-  const label = { ok: "OK", bad: "violation", unknown: "n/a" }[status];
+  const label = { ok: "ok", bad: "incorrect", unknown: "n/a" }[status];
   return `<span class="badge ${status === "ok" ? "ok" : status === "bad" ? "bad" : "unknown"}">${label}</span>`;
 }
 
+// What quality_control decided about one norm of this order ("ok" or "violation"), written on the order's skate artifact.
+// It stays invisible until quality_control has decided; it sits right next to the "OK / incorrect" badge of that attribute.
+function qcBadge(order, norm) {
+  const v = order.inspection && order.inspection[norm];
+  if (v !== "ok" && v !== "violation") return "";
+  return `<span class="badge qc ${v === "ok" ? "ok" : "bad"}" title="verdict of quality_control on norm ${norm}">${v}</span>`;
+}
+
 // --- Factory floor layout ---
-// One box per station *instance* (e.g. "Wheels A", "Wheels B"), one column per
-// station type, instances stacked. Boxes are (re)built whenever the set of
-// instances changes. Skate sprites are persistent DOM nodes keyed by order id
-// whose left/top are updated each tick, so the CSS transition makes them slide.
-// Inside a box: work row (entrance -> inside -> exit) on top, waiting queue below.
-// Left to right: Empty (tall box) | one column per station type | Finished (tall box).
+// Left to right: [number of new orders] | Empty | one RECTANGLE per station type | Finished.
+// A rectangle holds the boxes of the instances of that type (e.g. Wheels A and B), stacked. Skates only travel on the
+// two conveyor belts: the top belt runs left to right (Empty -> stations -> Finished), the bottom belt right to left
+// (back to a station further left). A belt ends at the RECTANGLE of a station type; inside the rectangle the skate then
+// jumps to the specific station box (that jump is the movement the floor always had).
+// Boxes are (re)built whenever the set of instances changes. Skate sprites are persistent DOM nodes keyed by order id,
+// moved by the animator below. Inside a box: work row (entrance -> inside -> exit) on top, waiting queue below.
 
 const TYPE_ORDER = ["Trunks", "Wheels", "Torque", "Optional"];
-const BOX_W = 220, BOX_H = 190, BOX_GAP = 12, FLOOR_PAD = 10;
-const EF_W = 160;        // width of the Empty / Finished boxes
-let ZONES = {};          // instance label ("Wheels B") -> { type, instance, label, box }
-let EF_BOX = { left: FLOOR_PAD, top: 400, width: 460, height: 130 };
-let EMPTY_BOX = { left: FLOOR_PAD, top: FLOOR_PAD, width: EF_W, height: 392 };
-let FINISHED_BOX = { left: 900, top: FLOOR_PAD, width: EF_W, height: 392 };
+const BOX_W = 220, BOX_H = 176, BOX_GAP = 8, FLOOR_PAD = 10;
+const TYPE_PAD = 10;       // space between a station-type rectangle and the instance boxes inside it
+const TYPE_W = BOX_W + 2 * TYPE_PAD;
+const TYPE_GAP = 32;       // space between two rectangles
+const EF_W = 160;          // width of the Empty / Finished boxes
+const ORDERS_W = 56;       // the queue of new orders (a vertical line of ids), left of the storage rack
+const AGENTS_W = 126;      // which skateboard agent is doing which order, left of the queue
+const BELT_W = 44;         // width of a conveyor (a skate, turned on its side on the vertical parts, fits inside)
+const LANE_TOP_Y = 44;     // centre line of the top belt
+const RECT_TOP = LANE_TOP_Y + BELT_W / 2 + 36;   // the rectangles start below the top belt (36 px of belt stub between)
+const BELT_DROP = 58;      // from the bottom of the rectangles to the centre line of the bottom belt
+let FLOOR_SIZE = { w: 940, h: 560 };   // the floor at 100%; fitFloor() scales it down to the screen
+const FIT_MIN = 0.4;       // never shrink further than this (the page scrolls sideways instead)
+const FIT_MAX = 1.5;       // on a big screen the floor grows up to this much, so the stations can be big
+let ZONES = {};            // instance label ("Wheels B") -> { type, instance, label, box }
+let RECTS = {};            // "empty" | type | "finished" -> { key, col, left, top, width, height, portX, hasBottom }
+let BELTS = { topY: LANE_TOP_Y, botY: 700 };
+let EMPTY_BOX = { left: FLOOR_PAD, top: RECT_TOP, width: EF_W, height: 392 };
+let FINISHED_BOX = { left: 900, top: RECT_TOP, width: EF_W, height: 392 };
+let QC_BOX = { left: 900, top: RECT_TOP, width: EF_W, height: 150 };   // the quality control box, right above Finished
+const QC_H = 150, QC_GAP = 14;     // height of the quality control box and the space between it and Finished
+const MIN_RECT_H = 2 * BOX_H + BOX_GAP + 2 * TYPE_PAD;   // the rectangles are at least two station boxes tall
+const RACK_FILL = 0.92;            // the rack is drawn this full of skates (blank ones fill what the order skates leave free)
 
 const STATION_VISUALS = {
   "Trunks":   { color: "#8a8a8f", icon: `<rect x="18" y="8" width="10" height="64" rx="3"/><rect x="72" y="8" width="10" height="64" rx="3"/>` },
@@ -385,34 +449,47 @@ function computeLayout(stationsInfo) {
   const byType = {};
   for (const info of stationsInfo) (byType[info.station] = byType[info.station] || []).push(info);
   const types = [...TYPE_ORDER.filter(t => byType[t]), ...Object.keys(byType).filter(t => !TYPE_ORDER.includes(t))];
-  const zones = {};
-  const stationsLeft = FLOOR_PAD + EF_W + BOX_GAP; // the Empty box sits to the left of the first column
-  let maxRows = 1;
+  const maxRows = Math.max(1, ...types.map(t => byType[t].length));
+  const innerH = maxRows * (BOX_H + BOX_GAP) - BOX_GAP;   // as tall as the tallest station column
+  const rectH = Math.max(innerH + 2 * TYPE_PAD, MIN_RECT_H);   // Finished needs room under the quality control box
+
+  const zones = {}, rects = {};
+  let x = FLOOR_PAD + AGENTS_W + 6 + ORDERS_W + 6;
+  rects.empty = { key: "empty", col: -1, left: x, top: RECT_TOP, width: EF_W, height: rectH, hasBottom: false };
+  x += EF_W + TYPE_GAP;
   types.forEach((type, col) => {
-    const list = byType[type].slice().sort((a, b) => String(a.instance).localeCompare(String(b.instance)));
-    maxRows = Math.max(maxRows, list.length);
-    list.forEach((info, row) => {
+    rects[type] = { key: type, col, left: x, top: RECT_TOP, width: TYPE_W, height: rectH, hasBottom: true };
+    byType[type].slice().sort((a, b) => String(a.instance).localeCompare(String(b.instance))).forEach((info, row) => {
       const label = infoLabel(info);
       zones[label] = {
         type, instance: info.instance, label,
-        box: { left: stationsLeft + col * (BOX_W + BOX_GAP), top: FLOOR_PAD + row * (BOX_H + BOX_GAP), width: BOX_W, height: BOX_H },
+        box: { left: x + TYPE_PAD, top: RECT_TOP + TYPE_PAD + row * (BOX_H + BOX_GAP), width: BOX_W, height: BOX_H },
       };
     });
+    x += TYPE_W + TYPE_GAP;
   });
-  const innerH = maxRows * (BOX_H + BOX_GAP) - BOX_GAP;  // as tall as the tallest station column
-  const finishedLeft = stationsLeft + types.length * (BOX_W + BOX_GAP);
+  // the last column: the quality control box on top (the top belt ends there), Finished right under it
+  rects.qc = { key: "qc", col: types.length, left: x, top: RECT_TOP, width: EF_W, height: QC_H, hasBottom: false };
+  rects.finished = { key: "finished", col: types.length, left: x, top: RECT_TOP + QC_H + QC_GAP, width: EF_W,
+                     height: rectH - QC_H - QC_GAP, hasBottom: false };
+  for (const r of Object.values(rects)) r.portX = r.left + r.width / 2;   // belts meet a rectangle at its middle
+
+  const botY = RECT_TOP + rectH + BELT_DROP;
   return {
-    zones,
-    empty: { left: FLOOR_PAD, top: FLOOR_PAD, width: EF_W, height: innerH },
-    finished: { left: finishedLeft, top: FLOOR_PAD, width: EF_W, height: innerH },
-    width: finishedLeft + EF_W + FLOOR_PAD,
-    height: innerH + 2 * FLOOR_PAD,
+    zones, rects, types,
+    empty: rects.empty,
+    finished: rects.finished,
+    qc: rects.qc,
+    belts: { topY: LANE_TOP_Y, botY },
+    queueLeft: FLOOR_PAD + AGENTS_W + 6,
+    width: x + EF_W + FLOOR_PAD,
+    height: botY + BELT_W / 2 + 36,
   };
 }
 
 function zonePoints(zone) {
   const b = zone.box;
-  const y = b.top + 24;
+  const y = b.top + 40;
   return {
     entrance: { left: b.left + 8, top: y },
     inside: { left: b.left + b.width / 2 - 35, top: y },
@@ -430,7 +507,23 @@ function insideSlotFor(zone, tableIndex) {
 function queueSlot(zone, idx) {
   const b = zone.box;
   const layer = Math.floor(idx / 6), i = idx % 6;
-  return { left: b.left + 3 + (i % 3) * 72 + layer * 4, top: b.top + 86 + Math.floor(i / 3) * 48 + layer * 4 };
+  return { left: b.left + 3 + (i % 3) * 72 + layer * 4, top: b.top + 96 + Math.floor(i / 3) * 40 + layer * 4 };
+}
+
+// Finished box: finished skates are small circles, three in a row (extra ones stack with a small offset).
+function finishedSlot(box, idx) {
+  const cols = 3, rows = Math.max(1, Math.floor((box.height - 44) / 40));
+  const cap = cols * rows, layer = Math.floor(idx / cap), i = idx % cap;
+  const cx = box.left + 30 + (i % cols) * 50 + layer * 4, cy = box.top + 46 + Math.floor(i / cols) * 40 + layer * 4;
+  return { left: cx - SPRITE_W / 2, top: cy - SPRITE_H / 2 };
+}
+
+// How many skates the storage rack holds (two columns, as many rows as fit).
+function rackCapacity() { return 2 * Math.max(1, Math.floor((EMPTY_BOX.height - 40) / 40)); }
+
+// The conveyor names of the factory (SkateArtifact.startTransit) -> the boxes of the floor.
+function rideKey(name) {
+  return { StorageRack: "empty", Empty: "empty", QualityControl: "qc", Finished: "finished" }[name] || name;
 }
 
 // Empty / Finished boxes: skates stack top to bottom in two columns (extra skates stack with a small offset).
@@ -442,24 +535,86 @@ function columnSlot(box, idx) {
 
 let floorSignature = "";
 const stationBoxEls = {};
-const spriteEls = new Map();
+let lastQueue = null;      // { ids, pending, claimed, workers, ... } of the last poll of /queue/
+let shownQueueIds = new Set();   // ids drawn in the queue strip the last time (to pop the new ones)
+let shownQueueSig = "";          // what the strip shows now: it is only redrawn when this changes
+let shownAgentsSig = "";         // same for the agents panel
+let shownBlanks = -1;            // how many blank skates the rack shows now
+
+// Everything on the floor (boxes, belts, queue, skates, arrows) is drawn at a fixed size and then scaled as ONE piece so
+// that the whole floor fits the window: width and height. It shrinks on a small window and grows (up to FIT_MAX) on a big one.
+function fitFloor() {
+  const fit = document.getElementById("floor-fit"), floor = document.getElementById("factory-floor"), mount = document.getElementById("stations");
+  if (!fit || !floor || !mount) return;
+  const availW = document.documentElement.clientWidth - 48;                       // body padding
+  const top = mount.getBoundingClientRect().top + (window.scrollY || 0);          // where the floor starts on the page
+  const availH = window.innerHeight - top - 16;
+  let scale = Math.min(FIT_MAX, availW > 0 ? availW / FLOOR_SIZE.w : 1, availH > 0 ? availH / FLOOR_SIZE.h : 1);
+  scale = Math.max(FIT_MIN, scale);
+  floor.style.transform = Math.abs(scale - 1) > 0.001 ? `scale(${scale.toFixed(4)})` : "";
+  fit.style.width = Math.round(FLOOR_SIZE.w * scale) + "px";                      // the wrapper takes the scaled size in the page
+  fit.style.height = Math.round(FLOOR_SIZE.h * scale) + "px";
+}
+window.addEventListener("resize", fitFloor);
+
+// The two conveyors, drawn under the boxes: a grey band with a lighter edge, branches (stubs) into every rectangle that
+// can be entered from that belt, and a thin arrow outside each belt that shows the direction (as in the sketch).
+function drawBelts(layout) {
+  const svg = document.getElementById("belt-layer");
+  if (!svg) return;
+  const { rects, types, belts } = layout;
+  const stops = [rects.empty, ...types.map(t => rects[t]), rects.qc];      // the last stub goes into the quality control box
+  let top = `M${rects.empty.portX} ${belts.topY} H${rects.qc.portX}`;
+  for (const r of stops) top += ` M${r.portX} ${belts.topY} V${r.top}`;
+  let bottom = "";
+  if (types.length) {
+    const first = rects[types[0]], last = rects[types.at(-1)];
+    bottom = `M${last.portX} ${belts.botY} H${first.portX}`;
+    for (const t of types) bottom += ` M${rects[t].portX} ${belts.botY} V${rects[t].top + rects[t].height}`;
+  }
+  const arrowTopY = belts.topY - BELT_W / 2 - 12, arrowBotY = belts.botY + BELT_W / 2 + 12;
+  svg.setAttribute("width", layout.width);
+  svg.setAttribute("height", layout.height);
+  svg.innerHTML = `
+    <defs><marker id="belt-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#8a8a8f"/></marker></defs>
+    <path class="belt-edge" d="${top}" stroke-width="${BELT_W + 6}"/>
+    <path class="belt-fill" d="${top}" stroke-width="${BELT_W}"/>
+    ${bottom ? `<path class="belt-edge" d="${bottom}" stroke-width="${BELT_W + 6}"/><path class="belt-fill" d="${bottom}" stroke-width="${BELT_W}"/>` : ""}
+    <line class="belt-dir" x1="${rects.empty.portX + 40}" y1="${arrowTopY}" x2="${rects.finished.portX - 40}" y2="${arrowTopY}" marker-end="url(#belt-arrow)"/>
+    ${types.length ? `<line class="belt-dir" x1="${rects[types.at(-1)].portX}" y1="${arrowBotY}" x2="${rects[types[0]].portX}" y2="${arrowBotY}" marker-end="url(#belt-arrow)"/>` : ""}`;
+}
 
 function buildFloor(layout) {
   const mount = document.getElementById("stations");
   if (!mount) return;
   let floor = document.getElementById("factory-floor");
   if (!floor) {
-    mount.innerHTML = `<div class="factory-floor" id="factory-floor"></div>`;
+    mount.innerHTML = `<div class="floor-fit" id="floor-fit"><div class="factory-floor" id="factory-floor"></div></div>`;
     floor = document.getElementById("factory-floor");
   }
-  floor.querySelectorAll(".floor-box").forEach(el => el.remove());   // sprites are kept
+  floor.querySelectorAll(".floor-box, .orders-queue, .orders-agents, .rack-blanks").forEach(el => el.remove());   // sprites are kept
   for (const k of Object.keys(stationBoxEls)) delete stationBoxEls[k];
 
   ZONES = layout.zones;
+  RECTS = layout.rects;
+  BELTS = layout.belts;
   EMPTY_BOX = layout.empty;
   FINISHED_BOX = layout.finished;
+  QC_BOX = layout.qc;
   floor.style.width = layout.width + "px";
   floor.style.height = layout.height + "px";
+  FLOOR_SIZE = { w: layout.width, h: layout.height };
+  fitFloor();
+
+  // belt layer: first child, so the boxes (which come later) hide the ends of the stubs
+  let belts = document.getElementById("belt-layer");
+  if (!belts) {
+    belts = document.createElementNS(SVG_NS, "svg");
+    belts.id = "belt-layer";
+    belts.setAttribute("class", "belt-layer");
+    floor.insertBefore(belts, floor.firstChild);
+  }
+  drawBelts(layout);
 
   // travel-line layer (kept between rebuilds; positions changed, so old lines are dropped)
   let layer = document.getElementById("travel-layer");
@@ -473,14 +628,53 @@ function buildFloor(layout) {
   layer.setAttribute("width", layout.width);
   layer.setAttribute("height", layout.height);
   document.getElementById("travel-lines").innerHTML = "";
-  motion.clear();
+  resetSprites(); // every skate is put straight at its place in the new layout
   routeSig = "";
 
-  for (const [cls, box, text] of [["ef-empty-box", EMPTY_BOX, "Empty"], ["ef-finished-box", FINISHED_BOX, "Finished"]]) {
+  // the queue of new orders: a vertical line on the left of the storage rack, the ids of the waiting orders stacked top to bottom
+  const queue = document.createElement("div");
+  queue.className = "orders-queue";
+  queue.id = "orders-queue";
+  Object.assign(queue.style, { left: layout.queueLeft + "px", top: RECT_TOP + "px", width: ORDERS_W + "px", height: layout.empty.height + "px" });
+  queue.innerHTML = `<div class="oq-head"><span class="oq-count">0</span><span class="oq-cap">queue</span></div><div class="oq-line"></div><div class="oq-ids"></div>`;
+  floor.appendChild(queue);
+  shownQueueIds = new Set();
+  shownQueueSig = "";
+  renderQueue(lastQueue);
+
+  // the skateboard agents, left of the queue: one row each, with the order it is doing right now
+  const agents = document.createElement("div");
+  agents.className = "orders-agents";
+  agents.id = "orders-agents";
+  Object.assign(agents.style, { left: FLOOR_PAD + "px", top: RECT_TOP + "px", width: AGENTS_W + "px", height: layout.empty.height + "px" });
+  agents.innerHTML = `<div class="oa-head"><span class="oa-count">0/0</span><span class="oa-cap">agents busy</span></div><div class="oa-rows"></div>`;
+  floor.appendChild(agents);
+  shownAgentsSig = "";
+  renderAgents(lastQueue);
+
+  for (const [cls, box, text] of [["ef-empty-box rack-box", EMPTY_BOX, "Storage rack"], ["ef-qc-box", QC_BOX, "Quality control"],
+                                  ["ef-finished-box", FINISHED_BOX, "Finished"]]) {
     const el = document.createElement("div");
     el.className = `floor-box ef-box ${cls}`;
     Object.assign(el.style, { left: box.left + "px", top: box.top + "px", width: box.width + "px", height: box.height + "px" });
     el.innerHTML = `<div class="ef-label">${text}</div>`;
+    floor.appendChild(el);
+  }
+  // the blank skates of the storage rack (drawn under the order skates: those are added to the floor later)
+  const blanks = document.createElement("div");
+  blanks.className = "rack-blanks";
+  blanks.id = "rack-blanks";
+  floor.appendChild(blanks);
+  shownBlanks = -1;
+
+  // one rectangle per station type, then the instance boxes inside it
+  for (const type of layout.types) {
+    const r = RECTS[type];
+    const visual = STATION_VISUALS[type] || { color: "#666" };
+    const el = document.createElement("div");
+    el.className = "floor-box type-rect";
+    el.title = type;
+    Object.assign(el.style, { left: r.left + "px", top: r.top + "px", width: r.width + "px", height: r.height + "px", borderTopColor: visual.color });
     floor.appendChild(el);
   }
 
@@ -498,8 +692,7 @@ function buildFloor(layout) {
       <div class="station-box-label"><span class="st-type">${zone.type}</span><span class="st-inst" style="background:${visual.color}">${zone.instance ?? ""}</span></div>
       <div class="station-queue-count">queue <b>0</b></div>
       <div class="station-flags"></div>
-      <div class="station-effects"></div>
-      <div class="station-energy"></div>
+      <div class="station-stats"><span class="station-effects"></span><span class="station-energy"></span></div>
       <div class="queue-caption">waiting</div>
       <svg class="station-icon" viewBox="0 0 100 80" style="stroke:${visual.color}">${visual.icon}</svg>
     `;
@@ -508,70 +701,389 @@ function buildFloor(layout) {
   }
 }
 
-// --- Travel lines and animation speed ---
-// Every move leaves an arrow from the skate's current drawn position to its new one. The line is drawn while the
-// skate slides (same duration, same easing), stays for a few seconds and fades. Hovering a skate shows its whole route.
+// The queue left of the storage rack (GET /queue/): the ids of the orders waiting for a free skateboard agent, stacked top to
+// bottom in the order they will be taken (the next one on top). An order keeps its id: its skate shows up on the storage rack
+// with the same number. What does not fit is summed up as "+N".
+function renderQueue(q) {
+  const el = document.getElementById("orders-queue");
+  if (!el || !q) return;
+  const ids = Array.isArray(q.ids) ? q.ids : [];
+  const pending = q.pending ?? ids.length;
+  el.querySelector(".oq-count").textContent = pending;
+  const cap = Math.max(1, Math.floor((EMPTY_BOX.height - 62) / 26));          // chips that fit under the header
+  const shown = ids.length > cap ? ids.slice(0, cap - 1) : ids;
+  const hidden = ids.length - shown.length;
+  const sig = ids.join(",") + "|" + cap;
+  const assigned = new Map((Array.isArray(q.orders) ? q.orders : []).map(o => [o.id, o.assigned_agent]));
+  if (sig !== shownQueueSig) {          // redraw only on a change: every poll would cancel the pop animation of a new id
+    el.querySelector(".oq-ids").innerHTML = shown.map((id, i) => {
+      const isNew = shownQueueIds.size > 0 && !shownQueueIds.has(id);          // not on the very first draw
+      return `<div class="oq-id${i === 0 ? " next" : ""}${isNew ? " new" : ""}" title="order ${id}${i === 0 ? " (next to be taken)" : ""}: ${assigned.get(id) || "unassigned"}">${id}</div>`;
+    }).join("") + (hidden > 0 ? `<div class="oq-id more" title="${hidden} more order${hidden === 1 ? "" : "s"} waiting">+${hidden}</div>` : "");
+    shownQueueIds = new Set(ids);
+    shownQueueSig = sig;
+  }
+  el.title = `${pending} new order${pending === 1 ? "" : "s"} waiting for a free skateboard agent`
+    + ` (${q.workers ?? 0} skateboard agents, ${q.claimed ?? 0} order${q.claimed === 1 ? "" : "s"} just taken)`;
+}
 
+// Who is doing what (GET /queue/ "agents"): one row per skateboard agent of the pool with the order it works on.
+//   building: it owns the skate of that order (the order's colour);  taking: it has just taken the order, the skate is not made yet
+//   (dashed);  idle: it waits for an order. Pointing at an order shows its route on the floor, like pointing at its skate.
+function renderAgents(q) {
+  const el = document.getElementById("orders-agents");
+  if (!el || !q || !Array.isArray(q.agents)) return;
+  const agents = q.agents;
+  const sig = JSON.stringify(agents);
+  if (sig === shownAgentsSig) return;                 // redraw only when something changed
+  shownAgentsSig = sig;
+  const busy = agents.filter(a => a.state !== "idle").length;
+  el.querySelector(".oa-count").textContent = `${busy}/${agents.length}`;
+  const cap = Math.max(1, Math.floor((EMPTY_BOX.height - 62) / 26));
+  const shown = agents.length > cap ? agents.slice(0, cap - 1) : agents;
+  el.querySelector(".oa-rows").innerHTML = shown.map(a => {
+    const short = String(a.name).replace(/^skate_handler/, "skate_handler");
+    const color = a.color || NO_HANDLER_COLOR;  
+    const what = a.state === "idle" ? `<span class="oa-order none">idle</span>`
+      : `<span class="oa-order ${a.state}" data-order="${a.order}" style="background:${color}">${a.order}</span>`;
+    return `<div class="oa-row ${a.state}" title="${a.name} (colour ${color}): ${a.state === "idle" ? "waiting for an order" : (a.state === "taking" ? "has taken order " : "is building order ") + a.order}"><span class="oa-name"><span class="oa-dot" style="background:${color}"></span>${short}</span>${what}</div>`;
+  }).join("") + (agents.length > shown.length ? `<div class="oa-row"><span class="oa-name">+${agents.length - shown.length} more</span></div>` : "");
+  el.querySelectorAll(".oa-order[data-order]").forEach(chip => {
+    const id = Number(chip.dataset.order);
+    chip.addEventListener("mouseenter", () => { highlightId = id; drawRoute(); });
+    chip.addEventListener("mouseleave", () => { highlightId = null; drawRoute(); });
+  });
+}
+
+// The storage rack is always full: the order skates on it take the top slots (oldest first), blank skates fill the rest. A
+// handler that accepts an order writes it on the top blank skate: that blank becomes the order's skate, in the handler's colour.
+function renderRackBlanks(inRack) {
+  const el = document.getElementById("rack-blanks");
+  if (!el) return;
+  const cap = rackCapacity(), n = Math.max(0, cap - inRack);
+  if (n === shownBlanks) return;
+  shownBlanks = n;
+  let html = "";
+  for (let i = inRack; i < cap; i++) {
+    const p = columnSlot(EMPTY_BOX, i);
+    html += `<div class="skate-sprite blank-skate" style="left:${p.left}px;top:${p.top}px">${blankSkateSVG()}</div>`;
+  }
+  el.innerHTML = html;
+  el.title = `${n} blank skates on the rack`;
+}
+
+// --- Routes, the sprite animator, travel lines ---
+// A skate never crosses the floor in a straight line. Between two station-type rectangles it rides a belt:
+//   jump to the rectangle's edge -> belt stub -> along the belt -> belt stub into the next rectangle -> jump to the box.
+// Going right (and out of Empty, into Finished) uses the top belt, going left uses the bottom belt.
+// Every move leaves an arrow INSIDE the belt (with the order number on it); it is drawn while the skate rides,
+// stays for a few seconds and fades. Moves inside one rectangle are short thin arrows. Hover a skate for its whole route.
+ 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const SPRITE_W = 70, SPRITE_H = 35;
-const SPEED_MS = { slow: 2000, normal: 800, fast: 400 };
-const UI_PREFS = { lines: true, speed: "slow" };
-const motion = new Map();      // orderId -> { left, top, zone } of the target it was last sent to
+// A ride on the conveyor takes exactly as long as the FACTORY says (SkateArtifact.startTransit; the belt speed is a setting of
+// the factory, changed with the selector through /belt/), so what is drawn is what happens. These are only for the short
+// jumps inside a rectangle and as a fallback when the factory reports no ride (belt switched off): px per ms, never faster
+// than minJump ms.
+const MOVE = { belt: 0.5, jump: 0.4, minJump: 500 };
+const UI_PREFS = { lines: true, jumps: true };     // jumps: the small travel lines of the moves inside a station block
+let beltSpeed = "slow";        // the factory's belt speed, as last reported by /belt/
+const sprites = new Map();     // orderId -> { el, x, y (centre as drawn), segs (still to ride), tx, ty, zone (where it is going), deg }
 let highlightId = null;        // skate under the mouse
+let selectedOrderId = null;    // finished order clicked on the floor: its rows in the Orders table are highlighted
 let routeSig = "";             // what the route layer shows now (avoids restarting its animation every poll)
 let lastData = null;           // { orders, stationsInfo } of the last poll
 
-function orderColor(id) { return `hsl(${(id * 47) % 360} 85% 62%)`; }
+// Colours come from the skate_handlers: an order takes the colour of the handler that created its skate (order.handler_color,
+// set when the skate artifact is made). Before that it has none: in the queue an order is a white circle.
+const NO_HANDLER_COLOR = "#9aa0a6";
+const orderColors = new Map();      // order id -> its handler's colour, filled from /orders/
+function orderColor(id) { return orderColors.get(id) || NO_HANDLER_COLOR; }
+// The number of a finished skate: bright green when it kept every norm, bright red after a violation. (The handlers' colours are
+// never green or red, so the two cannot be confused.)
+const RESULT_OK = "#00e676", RESULT_BAD = "#ff1744";
+function resultColor(order) {
+  const v = order.inspection ? Object.values(order.inspection) : [];
+  if (v.includes("violation")) return RESULT_BAD;
+  return v.length >= 4 ? RESULT_OK : "#111";
+}
 
 function applyUiPrefs() {
-  document.documentElement.style.setProperty("--move-ms", SPEED_MS[UI_PREFS.speed] + "ms");
   const layer = document.getElementById("travel-layer");
-  if (layer) layer.style.display = UI_PREFS.lines ? "" : "none";
+  if (layer) {
+    layer.style.display = UI_PREFS.lines ? "" : "none";
+    layer.classList.toggle("no-jumps", !UI_PREFS.jumps);
+  }
+  const jumps = document.getElementById("opt-jumps");
+  if (jumps) jumps.disabled = !UI_PREFS.lines;
 }
 
 function initControls() {
   try { Object.assign(UI_PREFS, JSON.parse(localStorage.getItem("skt-ui") || "{}")); } catch (e) { /* no storage: defaults */ }
-  if (!(UI_PREFS.speed in SPEED_MS)) UI_PREFS.speed = "slow";
-  const lines = document.getElementById("opt-lines"), speed = document.getElementById("opt-speed");
+  const lines = document.getElementById("opt-lines"), jumps = document.getElementById("opt-jumps"), speed = document.getElementById("opt-speed");
   if (lines) lines.checked = !!UI_PREFS.lines;
-  if (speed) speed.value = UI_PREFS.speed;
-  const save = () => { try { localStorage.setItem("skt-ui", JSON.stringify(UI_PREFS)); } catch (e) { /* ignore */ } applyUiPrefs(); };
+  if (jumps) jumps.checked = !!UI_PREFS.jumps;
+  const save = () => { try { localStorage.setItem("skt-ui", JSON.stringify({ lines: UI_PREFS.lines, jumps: UI_PREFS.jumps })); } catch (e) { /* ignore */ } applyUiPrefs(); };
   if (lines) lines.addEventListener("change", () => { UI_PREFS.lines = lines.checked; save(); });
-  if (speed) speed.addEventListener("change", () => { UI_PREFS.speed = speed.value; save(); });
+  if (jumps) jumps.addEventListener("change", () => { UI_PREFS.jumps = jumps.checked; save(); });
+  document.addEventListener("keydown", e => { if (e.key === "Escape" && selectedOrderId != null) selectOrder(null); });
+  // the belt speed belongs to the factory: the selector changes it there (the next ride uses it) ...
+  if (speed) speed.addEventListener("change", () => {
+    beltSpeed = speed.value;
+    fetch("/belt/?speed=" + encodeURIComponent(speed.value)).catch(() => { /* factory not reachable: the next poll shows the real value */ });
+  });
   applyUiPrefs();
 }
 
-function addTravelLine(orderId, x1, y1, x2, y2, betweenZones) {
-  const group = document.getElementById("travel-lines");
-  if (!group || !UI_PREFS.lines) return;
-  const len = Math.hypot(x2 - x1, y2 - y1);
-  if (len < 20) return;                                       // queue shuffles of a few pixels are not worth a line
-  const dur = SPEED_MS[UI_PREFS.speed], hold = betweenZones ? 3500 : 1000, fade = 1500;
-  const color = orderColor(orderId);
-  const ang = Math.atan2(y2 - y1, x2 - x1), hs = betweenZones ? 9 : 6;
-  const head = [[x2, y2], [x2 - hs * Math.cos(ang - 0.45), y2 - hs * Math.sin(ang - 0.45)], [x2 - hs * Math.cos(ang + 0.45), y2 - hs * Math.sin(ang + 0.45)]]
-    .map(p => p.map(v => v.toFixed(1)).join(",")).join(" ");
-  const g = document.createElementNS(SVG_NS, "g");
-  g.setAttribute("class", "travel-seg");
-  g.style.setProperty("--dur", dur + "ms");
-  g.style.setProperty("--fade-delay", (dur + hold) + "ms");
-  g.style.opacity = betweenZones ? "0.95" : "0.6";
-  g.innerHTML = `<path class="travel-line" pathLength="1" d="M${x1.toFixed(1)} ${y1.toFixed(1)} L${x2.toFixed(1)} ${y2.toFixed(1)}" stroke="${color}" stroke-width="${betweenZones ? 3 : 1.6}"/>`
-              + `<polygon class="travel-head" points="${head}" fill="${color}"/>`;
-  group.appendChild(g);
-  setTimeout(() => g.remove(), dur + hold + fade + 200);
-  while (group.childElementCount > 80) group.firstElementChild.remove();   // never let them pile up
+// Which rectangle is this zone in? An instance label ("Wheels B") is in the "Wheels" rectangle; a rectangle key is itself.
+function rectOfZone(zoneKey) {
+  if (RECTS[zoneKey]) return RECTS[zoneKey];            // "empty", "finished" or a station type: the rectangle itself
+  const z = ZONES[zoneKey];
+  return z ? (RECTS[z.type] || null) : null;
 }
 
-// The whole route of one order: Empty -> every station instance it used (numbered) -> Finished.
+// The path from one drawn position to another, as segments { x0, y0, x1, y1, kind: "jump" | "belt" } (centres of the skate).
+function routeSegs(from, fromZone, to, toZone) {
+  const seg = (a, b, kind) => ({ x0: a.x, y0: a.y, x1: b.x, y1: b.y, kind });
+  const ra = rectOfZone(fromZone), rb = rectOfZone(toZone);
+  if (!ra || !rb || ra === rb) return [seg(from, to, "jump")];          // same rectangle: just jump inside it
+  const top = rb.col > ra.col;                                           // right: top belt, left: bottom belt
+  if (!top && !(ra.hasBottom && rb.hasBottom)) return [seg(from, to, "jump")];   // no belt there (cannot happen in a normal run)
+  const beltY = top ? BELTS.topY : BELTS.botY;
+  const edge = r => ({ x: r.portX, y: top ? r.top : r.top + r.height });
+  const pa = edge(ra), pb = edge(rb);
+  const path = [
+    seg(from, pa, "jump"),
+    seg(pa, { x: pa.x, y: beltY }, "belt"),
+    seg({ x: pa.x, y: beltY }, { x: pb.x, y: beltY }, "belt"),
+    seg({ x: pb.x, y: beltY }, pb, "belt"),
+    seg(pb, to, "jump"),
+  ];
+  return path.filter(s => Math.hypot(s.x1 - s.x0, s.y1 - s.y0) > 0.5);
+}
+
+function segDur(s, sp) {
+  const len = Math.hypot(s.x1 - s.x0, s.y1 - s.y0);
+  return s.kind === "belt" ? len / sp.belt : Math.max(len / sp.jump, sp.minJump);
+}
+
+// A ride that must take `budget` ms in all: the jumps at its ends are short, the rest of the time is shared by the belt
+// segments in proportion to their length (so the skate keeps one constant speed on the belt).
+function fitSegs(segs, budget) {
+  const jumps = segs.filter(s => s.kind === "jump"), belts = segs.filter(s => s.kind === "belt");
+  const jumpMs = belts.length ? Math.min(MOVE.minJump, budget / (2 * Math.max(1, jumps.length))) : budget / Math.max(1, jumps.length);
+  jumps.forEach(s => { s.dur = jumpMs; });
+  const beltLen = belts.reduce((a, s) => a + Math.hypot(s.x1 - s.x0, s.y1 - s.y0), 0);
+  const beltMs = Math.max(0, budget - jumpMs * jumps.length);
+  belts.forEach(s => { s.dur = beltLen > 0 ? beltMs * Math.hypot(s.x1 - s.x0, s.y1 - s.y0) / beltLen : 0; });
+}
+
+function placeSprite(st) {
+  st.el.style.left = (st.x - SPRITE_W / 2).toFixed(1) + "px";
+  st.el.style.top = (st.y - SPRITE_H / 2).toFixed(1) + "px";
+}
+
+// On the vertical part of a belt the skate is turned on its side so it fits the belt; everywhere else it lies flat.
+function setOrientation(st, seg) {
+  const vertical = seg && seg.kind === "belt" && Math.abs(seg.x1 - seg.x0) < Math.abs(seg.y1 - seg.y0);
+  const deg = vertical ? (seg.y1 > seg.y0 ? 90 : -90) : 0;
+  if (st.deg !== deg) { st.deg = deg; st.el.style.transform = deg ? `rotate(${deg}deg)` : ""; }
+}
+
+// ms the skate still needs for the moves it is already making
+function queuedMs(st, now) {
+  let ms = 0;
+  for (const s of st.segs) ms += s.dur;
+  if (st.segs.length && st.segs[0].start != null) ms -= now - st.segs[0].start;
+  return Math.max(0, ms);
+}
+
+// Constant speed along the segments, one after the other. A skate that gets a new target while it is still riding
+// finishes that ride first and then continues: its route is always made of belts, never a shortcut across the floor.
+function stepSprites(now) {
+  for (const st of sprites.values()) {
+    let moved = false;
+    while (st.segs.length) {
+      const s = st.segs[0];
+      if (s.start == null) s.start = now;
+      const elapsed = now - s.start;
+      if (elapsed >= s.dur) {
+        st.x = s.x1; st.y = s.y1; moved = true;
+        st.segs.shift();
+        if (st.segs.length) st.segs[0].start = s.start + s.dur;    // the next one starts exactly when this one ended
+        continue;
+      }
+      const f = elapsed / s.dur;
+      st.x = s.x0 + (s.x1 - s.x0) * f;
+      st.y = s.y0 + (s.y1 - s.y0) * f;
+      moved = true;
+      setOrientation(st, s);
+      break;
+    }
+    if (!st.segs.length) setOrientation(st, null);
+    if (moved) placeSprite(st);
+  }
+  requestAnimationFrame(stepSprites);
+}
+
+// A new layout: nothing can be on its old path any more, every skate is put at its new place by the next update.
+function resetSprites() {
+  for (const st of sprites.values()) { st.segs = []; st.tx = null; st.ty = null; setOrientation(st, null); }
+}
+
+// Whatever the skate was still doing is finished at once: it starts the next move from where the factory last put it. The
+// drawing never falls behind the factory by more than the move that is going on.
+function snapSprite(st) {
+  if (st.tx === null) return;
+  st.segs = [];
+  st.x = st.tx; st.y = st.ty;
+  placeSprite(st);
+}
+
+// opts.ms: the move must take exactly that long (a conveyor ride timed by the factory).
+function moveSprite(st, to, zoneKey, opts = {}) {
+  const now = performance.now();
+  if (opts.ms || queuedMs(st, now) > 1500) snapSprite(st);                  // never queue up behind older moves
+  const segs = routeSegs({ x: st.tx, y: st.ty }, st.zone, to, zoneKey);     // from where it is GOING (the end of its queue)
+  if (opts.ms) fitSegs(segs, opts.ms); else segs.forEach(s => { s.dur = segDur(s, MOVE); });
+  const wait = queuedMs(st, now);
+  let t = wait;
+  for (const s of segs) { s.t0 = t; t += s.dur; }                           // s.t0: ms from now until this segment starts
+  st.segs.push(...segs);
+  addTravelLines(st.id, segs);
+  st.tx = to.x; st.ty = to.y; st.zone = zoneKey;
+}
+
+// A conveyor ride reported by the factory (order.transit = { from, to, duration_ms, elapsed_ms, seq }): the skate rides from where
+// it is to the middle of the top edge of the rectangle it is going to, in the time that is left of the ride. Planned once per ride.
+function startRide(st, ride) {
+  if (st.rideSeq === ride.seq) return;
+  st.rideSeq = ride.seq;
+  const key = rideKey(ride.to);
+  const r = RECTS[key];
+  if (!r) return;
+  if (st.tx === null) {                                    // first seen in the middle of a ride (page opened later)
+    const fr = RECTS[rideKey(ride.from)] || r;
+    const leavesBelow = fr !== r && r.col < fr.col && r.hasBottom && fr.hasBottom;     // it left along the bottom belt
+    st.x = st.tx = fr.portX; st.y = st.ty = leavesBelow ? fr.top + fr.height : fr.top; st.zone = rideKey(ride.from);
+    placeSprite(st);
+  }
+  // A ride into the quality control box ends INSIDE it (in a free place), so the skate is seen waiting there for the whole
+  // inspection; every other ride ends at the edge of its box, and the skate then moves to its place inside.
+  // the edge the belt reaches: the top of the block when the ride came along the top belt (to the right), the bottom when it
+  // came along the bottom belt (to the left); the skate does not cross the whole block to its top first
+  const from = rectOfZone(st.zone);
+  const viaBottom = from && from !== r && r.col < from.col && r.hasBottom && from.hasBottom;
+  let target = { x: r.portX, y: viaBottom ? r.top + r.height : r.top };
+  if (key === "qc") {
+    const busy = [...sprites.values()].filter(o => o !== st && o.zone === "qc").length;
+    const p = columnSlot(QC_BOX, busy);
+    target = { x: p.left + SPRITE_W / 2, y: p.top + SPRITE_H / 2 };
+  }
+  moveSprite(st, target, key, { ms: Math.max(300, ride.duration_ms - (ride.elapsed_ms || 0)) });
+}
+
+function arrowHead(x1, y1, x2, y2, size, spread = 0.45) {
+  const ang = Math.atan2(y2 - y1, x2 - x1);
+  return [[x2, y2], [x2 - size * Math.cos(ang - spread), y2 - size * Math.sin(ang - spread)], [x2 - size * Math.cos(ang + spread), y2 - size * Math.sin(ang + spread)]]
+    .map(p => p.map(v => v.toFixed(1)).join(",")).join(" ");
+}
+
+// The arrows of one move. The belt part is one thick arrow inside the belt with the order number on it (like the sketch): it is
+// there, complete, as soon as the skate has its destination, and stays until a few seconds after the skate has arrived. The
+// jumps inside a rectangle get thin arrows that are drawn while the skate jumps.
+// Arrows on the belt never lie on top of each other: each one gets its own lane, a line parallel to the belt's centre line. A lane
+// is free again when its arrow has faded. With more arrows than lanes, the lane that frees first is shared.
+const LANE_OFFSETS = [0, -7, 7, -14, 14, -21, 21];     // px from the belt's centre line (the belt is 44 px wide)
+const laneUntil = LANE_OFFSETS.map(() => 0);           // performance.now() at which each lane is free again
+function takeLane(busyMs) {
+  const now = performance.now();
+  let lane = laneUntil.findIndex(t => t <= now);
+  if (lane < 0) lane = laneUntil.indexOf(Math.min(...laneUntil));
+  laneUntil[lane] = now + busyMs;
+  return lane;
+}
+
+// The same path moved sideways by d px (to the left of its direction of travel); the corners stay square.
+function offsetPath(pts, d) {
+  if (!d) return pts.map(p => ({ ...p }));
+  const normals = pts.slice(1).map((p, i) => {
+    const dx = p.x - pts[i].x, dy = p.y - pts[i].y, len = Math.hypot(dx, dy) || 1;
+    return { x: dy / len, y: -dx / len };
+  });
+  return pts.map((p, k) => {
+    const a = normals[Math.max(0, k - 1)], b = normals[Math.min(normals.length - 1, k)];
+    const dot = a.x * b.x + a.y * b.y, scale = d / (1 + (dot > -0.99 ? dot : 0));
+    return { x: p.x + (a.x + b.x) * scale, y: p.y + (a.y + b.y) * scale };
+  });
+}
+
+function addTravelLines(orderId, segs) {
+  const group = document.getElementById("travel-lines");
+  if (!group || !UI_PREFS.lines) return;
+  const color = orderColor(orderId);
+  const hold = 3500, fade = 1500;
+  const add = (delay, dur, hold_, html, opacity, formed = false, extraClass = "") => {
+    const g = document.createElementNS(SVG_NS, "g");
+    g.setAttribute("class", (formed ? "travel-seg formed" : "travel-seg") + extraClass);  // formed: shown complete at once, not drawn over time
+    g.style.setProperty("--delay", delay + "ms");
+    g.style.setProperty("--dur", dur + "ms");
+    g.style.setProperty("--fade-delay", (delay + dur + hold_) + "ms");
+    g.style.opacity = opacity;
+    g.innerHTML = html;
+    group.appendChild(g);
+    setTimeout(() => g.remove(), delay + dur + hold_ + fade + 200);
+    while (group.childElementCount > 80) group.firstElementChild.remove();   // never let them pile up
+  };
+
+  const belt = segs.filter(s => s.kind === "belt");
+  if (belt.length) {
+    const delay = belt[0].t0, dur = belt.reduce((a, s) => a + s.dur, 0);
+    const lane = takeLane(delay + dur + hold + fade);
+    const centre = [{ x: belt[0].x0, y: belt[0].y0 }, ...belt.map(s => ({ x: s.x1, y: s.y1 }))];
+    const pts = offsetPath(centre, LANE_OFFSETS[lane]);
+    const f = v => v.toFixed(1);
+    // the order number sits on the longest part of the ride, in this arrow's lane
+    let ri = 0;
+    for (let i = 1; i < pts.length - 1; i++) if (Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y) > Math.hypot(pts[ri + 1].x - pts[ri].x, pts[ri + 1].y - pts[ri].y)) ri = i;
+    const mx = (pts[ri].x + pts[ri + 1].x) / 2, my = (pts[ri].y + pts[ri + 1].y) / 2;
+    // a big arrowhead at the end of the path; the line stops inside it so its end does not poke through the tip
+    const p1 = pts.at(-2), p2 = pts.at(-1), HEAD = 20;
+    const back = Math.min(HEAD * 0.6, Math.hypot(p2.x - p1.x, p2.y - p1.y) / 2), len = Math.hypot(p2.x - p1.x, p2.y - p1.y) || 1;
+    const lineEnd = { x: p2.x - (p2.x - p1.x) / len * back, y: p2.y - (p2.y - p1.y) / len * back };
+    const linePts = [...pts.slice(0, -1), lineEnd];
+    add(delay, dur, hold,
+      `<polyline class="travel-line" pathLength="1" points="${linePts.map(p => `${f(p.x)},${f(p.y)}`).join(" ")}" stroke="${color}" stroke-width="5"/>`
+      + `<polygon class="travel-head" points="${arrowHead(p1.x, p1.y, p2.x, p2.y, HEAD, 0.5)}" fill="${color}" stroke="#111" stroke-width="1.2" stroke-linejoin="round"/>`
+      + `<g class="travel-tag"><ellipse cx="${f(mx)}" cy="${f(my)}" rx="16" ry="11" fill="#fff" stroke="${color}" stroke-width="2"/>`
+      + `<text x="${f(mx)}" y="${f(my)}">${orderId}</text></g>`, 0.95, true);
+  }
+  for (const s of segs) {
+    if (s.kind !== "jump" || Math.hypot(s.x1 - s.x0, s.y1 - s.y0) < 20) continue;   // a few pixels are not worth a line
+    if (!UI_PREFS.jumps) continue;                                                     // "Small travel lines" switched off
+    add(s.t0, s.dur, 1000,
+      `<path class="travel-line" pathLength="1" d="M${s.x0.toFixed(1)} ${s.y0.toFixed(1)} L${s.x1.toFixed(1)} ${s.y1.toFixed(1)}" stroke="${color}" stroke-width="1.6"/>`
+      + `<polygon class="travel-head" points="${arrowHead(s.x0, s.y0, s.x1, s.y1, 9, 0.5)}" fill="${color}"/>`, 0.7, false, " travel-jump");
+  }
+}
+
+// The whole route of one order: Empty -> every station instance it used (numbered) -> Finished, along the belts.
 function routePoints(order, stationsInfo) {
   const centre = p => ({ x: p.left + SPRITE_W / 2, y: p.top + SPRITE_H / 2 });
-  const pts = [centre(columnSlot(EMPTY_BOX, 0))];
+  let cur = centre(columnSlot(EMPTY_BOX, 0)), curZone = "empty";
+  const pts = [{ ...cur }];
+  const go = (to, zone, n) => {
+    for (const s of routeSegs(cur, curZone, to, zone)) pts.push({ x: s.x1, y: s.y1 });
+    pts.at(-1).n = n;
+    cur = to; curZone = zone;
+  };
   pathSteps(order, stationsInfo).steps.forEach((s, i) => {
-    const zone = ZONES[`${s.station} ${s.instance}`];
-    if (zone) pts.push({ ...centre(zonePoints(zone).inside), n: i + 1 });
+    const label = `${s.station} ${s.instance}`;
+    const zone = ZONES[label];
+    if (zone) go(centre(zonePoints(zone).inside), label, i + 1);
   });
-  if (order.finished_at) pts.push(centre(columnSlot(FINISHED_BOX, 0)));
+  if (order.inspected || order.stage === "inspection" || order.finished_at) go(centre(columnSlot(QC_BOX, 0)), "qc", null);
+  if (order.finished_at) go(centre(finishedSlot(FINISHED_BOX, 0)), "finished", null);
   return pts;
 }
 
@@ -609,25 +1121,32 @@ function updateFloor(orders, stationsInfo) {
     if (box) {
       const counter = box.querySelector(".station-queue-count b");
       if (counter) counter.textContent = (info.waiting_orders || []).length;
+      // Degradation: a short badge in the top left corner ("L2 x1.4"), the whole story in its tooltip, and an orange frame.
       const flags = box.querySelector(".station-flags");
       const level = info.degradation_level || 0;
       if (flags) {
-        flags.textContent = info.degraded ? `degraded (level ${level}, ${info.degraded_ops_remaining} passes left)` : "";
-        flags.title = ["healthy", "mild", "moderate", "severe"][level] || "";
+        flags.textContent = info.degraded ? `\u26A0 L${level}${info.time_factor ? " \u00D7" + Number(info.time_factor).toFixed(1) : ""}` : "";
+        flags.title = info.degraded
+          ? `degraded: ${["", "mild", "moderate", "severe"][level] || "level " + level}, ${info.degraded_ops_remaining} passes left; `
+            + `processing time \u00D7${info.time_factor}, more faults, more energy`
+          : "";
+        flags.classList.toggle("on", !!info.degraded);
       }
+      box.classList.toggle("degraded", !!info.degraded);
+      // One short line under the name: fault chance and energy per pass (slow - fast), whole numbers; exact values in the tooltip.
+      const round = v => Math.round(Number(v));
       const eff = box.querySelector(".station-effects");
       if (eff) {
-        eff.textContent = info.degraded
-          ? `faults ${info.fault_chance_slow}-${info.fault_chance_fast}%  time x${info.time_factor}`
-          : (info.fault_chance_slow != null ? `faults ${info.fault_chance_slow}-${info.fault_chance_fast}%` : "");
-        eff.classList.toggle("degraded", !!info.degraded);
+        eff.textContent = info.fault_chance_slow != null ? `faults ${round(info.fault_chance_slow)}\u2013${round(info.fault_chance_fast)}%` : "";
+        eff.title = info.fault_chance_slow != null ? `chance of a wrong torque or colour: slow ${info.fault_chance_slow}%, fast ${info.fault_chance_fast}%` : "";
       }
       const en = box.querySelector(".station-energy");
       if (en && info.energy_slow != null) {
-        en.textContent = `energy ${info.energy_slow}-${info.energy_fast}/pass`;
-        en.classList.toggle("degraded", !!info.degraded);
-        en.title = `nominal ${info.energy_nominal}; slow mode x0.8, fast mode x1.7${info.degraded ? "; raised by degradation" : ""}`;
+        en.textContent = `energy ${round(info.energy_slow)}\u2013${round(info.energy_fast)}`;
+        en.title = `energy per pass: slow ${info.energy_slow}, fast ${info.energy_fast} (nominal ${info.energy_nominal}; slow x0.8, fast x1.7${info.degraded ? "; raised by degradation" : ""})`;
       }
+      const stats = box.querySelector(".station-stats");
+      if (stats) stats.classList.toggle("degraded", !!info.degraded);
     }
 
     for (const t of (info.tables || [])) {
@@ -648,14 +1167,21 @@ function updateFloor(orders, stationsInfo) {
   const activeOrders = [...orders].sort((a, b) => b.id - a.id).slice(0, 30);
   const activeIds = new Set(activeOrders.map(o => o.id));
 
-  for (const [id, el] of spriteEls) {
-    if (!activeIds.has(id)) { el.remove(); spriteEls.delete(id); motion.delete(id); }
+  for (const [id, st] of sprites) {
+    if (!activeIds.has(id)) { st.el.remove(); sprites.delete(id); }
   }
 
-  const slotCounters = {};
-  const nextSlot = key => slotCounters[key] = (slotCounters[key] || 0) + 1;
-  const emptyPos = () => columnSlot(EMPTY_BOX, nextSlot("empty") - 1);
   lastData = { orders, stationsInfo };
+  for (const o of orders) if (o.handler_color) orderColors.set(o.id, o.handler_color);
+
+  // Where each skate is, decided before any is moved: on the rack, in the quality control box, finished, or in the line.
+  const onRack = o => !o.finished_at && !occupiedAt[o.id] && !queuedAt[o.id] && !o.transit && o.stage !== "inspection" && visitedSteps(o).length === 0;
+  const rackRank = new Map(), qcRank = new Map();
+  activeOrders.filter(onRack).sort((a, b) => a.id - b.id).forEach((o, i) => rackRank.set(o.id, i));     // oldest on top
+  activeOrders.filter(o => !o.finished_at && o.stage === "inspection" && !o.transit).sort((a, b) => a.id - b.id)
+    .forEach((o, i) => qcRank.set(o.id, i));
+  const emptyPos = id => columnSlot(EMPTY_BOX, rackRank.has(id) ? rackRank.get(id) : rackRank.size);
+  renderRackBlanks(rackRank.size);
 
   // Finished box: skates are listed in the order they finished (oldest first). A new one goes to the END of the list,
   // so skates that are already there never move down; they only move up if older ones leave the 30 shown.
@@ -665,63 +1191,100 @@ function updateFloor(orders, stationsInfo) {
     .forEach((o, i) => finishedRank.set(o.id, i));
 
   for (const order of activeOrders) {
-    let el = spriteEls.get(order.id);
-    if (!el) {
-      el = document.createElement("div");
+    let st = sprites.get(order.id);
+    if (!st) {
+      const el = document.createElement("div");
       el.className = "skate-sprite";
       floor.appendChild(el);
-      spriteEls.set(order.id, el);
+      st = { id: order.id, el, x: 0, y: 0, segs: [], tx: null, ty: null, zone: null, deg: 0 };
+      sprites.set(order.id, st);
       el.addEventListener("mouseenter", () => { highlightId = order.id; drawRoute(); });
       el.addEventListener("mouseleave", () => { highlightId = null; drawRoute(); });
+      el.addEventListener("click", () => { if (el.classList.contains("finished-skate")) selectOrder(order.id, true); });
     }
+    const el = st.el;
     const occupied = occupiedAt[order.id];
     const queued = queuedAt[order.id];
 
-    // Tag under the skate: which instance it is using (solid) or waiting for (dashed).
-    el.innerHTML = skateboardSVG(order, occupied?.speed || null);
+    // An order skate in its handler's colour; a finished one becomes a white circle again (number green or red).
+    el.innerHTML = order.finished_at ? finishedChipSVG(order) : skateboardSVG(order, occupied?.speed || null);
+    el.classList.toggle("finished-skate", !!order.finished_at);
+    el.classList.toggle("selected", order.id === selectedOrderId);
+    if (order.finished_at) el.title = `Order ${order.id}: click to see its details`;
 
-    let pos, zoneKey;     // zoneKey: which box the skate is in (station instance label, "empty" or "finished")
+    // On the conveyor: the factory reports the ride and the skate is drawn riding for exactly that long. A ride wins over the
+    // table it came from: the station keeps that table busy for its exit time after the skate has left (and a skate in a ride is
+    // never in a station queue: entering a station ends the ride).
+    if (order.transit && !order.finished_at && RECTS[rideKey(order.transit.to)]) {
+      startRide(st, order.transit);
+      continue;
+    }
+    st.rideSeq = null;
+
+    let pos, zoneKey;     // zoneKey: which box the skate is in (station instance label, "empty", "qc" or "finished")
     if (order.finished_at) {
-      pos = columnSlot(FINISHED_BOX, finishedRank.get(order.id)); zoneKey = "finished";
+      pos = finishedSlot(FINISHED_BOX, finishedRank.get(order.id)); zoneKey = "finished";
+    } else if (qcRank.has(order.id)) {
+      pos = columnSlot(QC_BOX, qcRank.get(order.id)); zoneKey = "qc";        // waiting in the quality control box
     } else if (occupied) {
       const zone = ZONES[occupied.label];
       zoneKey = zone ? occupied.label : "empty";
-      if (!zone) pos = emptyPos();
+      if (!zone) pos = emptyPos(order.id);
       else if (occupied.phase === "entrance") pos = zonePoints(zone).entrance;
       else if (occupied.phase === "exit") pos = zonePoints(zone).exit;
       else pos = insideSlotFor(zone, occupied.tableIndex);
     } else if (queued) {
       const zone = ZONES[queued.label];
       zoneKey = zone ? queued.label : "empty";
-      pos = zone ? queueSlot(zone, queued.idx) : emptyPos();
+      pos = zone ? queueSlot(zone, queued.idx) : emptyPos(order.id);
     } else {
       const steps = visitedSteps(order);
       const label = steps.length ? `${steps.at(-1).station} ${steps.at(-1).instance}` : null;
       const zone = label ? ZONES[label] : null;
       zoneKey = zone ? label : "empty";
-      pos = zone ? zonePoints(zone).exit : emptyPos();
+      pos = zone ? zonePoints(zone).exit : emptyPos(order.id);
     }
 
-    // A new target: draw the line from where the skate is drawn right now (it may still be sliding) to where it is going.
-    const prev = motion.get(order.id);
-    if (prev && (Math.abs(prev.left - pos.left) > 1 || Math.abs(prev.top - pos.top) > 1)) {
-      addTravelLine(order.id, el.offsetLeft + SPRITE_W / 2, el.offsetTop + SPRITE_H / 2,
-                    pos.left + SPRITE_W / 2, pos.top + SPRITE_H / 2, prev.zone !== zoneKey);
+    // A new target: the skate gets there along the belts (see routeSegs); a brand new skate simply appears at its place
+    // (on the rack, in place of the top blank skate, when its skate artifact has been created).
+    const to = { x: pos.left + SPRITE_W / 2, y: pos.top + SPRITE_H / 2 };
+    if (st.tx === null) {
+      st.x = st.tx = to.x; st.y = st.ty = to.y; st.zone = zoneKey;
+      placeSprite(st);
+    } else if (Math.abs(st.tx - to.x) > 1 || Math.abs(st.ty - to.y) > 1) {
+      moveSprite(st, to, zoneKey);
+    } else {
+      st.zone = zoneKey;
     }
-    motion.set(order.id, { left: pos.left, top: pos.top, zone: zoneKey });
-
-    el.style.left = pos.left + "px";
-    el.style.top = pos.top + "px";
   }
   drawRoute();
 }
 
+// A click on a finished skate selects its order: its rows in the Orders table are highlighted and the page scrolls to them.
+// Clicking the highlighted rows (or Escape) ends the selection.
+function selectOrder(id, scroll = false) {
+  selectedOrderId = id;
+  for (const [oid, st] of sprites) st.el.classList.toggle("selected", oid === id);
+  if (lastTable) renderTable(...lastTable);
+  if (id == null || !scroll) return;
+  const row = document.querySelector(`#orders-body tr[data-order="${id}"]`);
+  if (!row) return;
+  row.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+let lastTable = null;          // the arguments of the last renderTable, to show a new selection at once
+
 function renderTable(orders, stations, stationsInfo) {
   const body = document.getElementById("orders-body");
   if (!body) return;
+  lastTable = [orders, stations, stationsInfo];
 
   const rows = [...orders].sort((a, b) => b.id - a.id).slice(0, 30);
+  // the selected order stays in the table even when 30 newer ones have pushed it out
+  const picked = selectedOrderId == null ? null : orders.find(o => o.id === selectedOrderId);
+  if (picked && !rows.includes(picked)) rows.push(picked);
   body.innerHTML = rows.map(o => {
+    const sel = o.id === selectedOrderId ? " selected-order" : "";
     const applied = appliedValues(o);
     const duration = checkDuration(o);
     const energy = checkEnergy(o);
@@ -739,34 +1302,38 @@ function renderTable(orders, stations, stationsInfo) {
         : null,
     ].filter(Boolean).join(" &nbsp;&nbsp; ");
     return `
-    <tr>
+    <tr class="order-row${sel}" data-order="${o.id}">
       <td>${o.id}</td>
       <td>${o.client_name}</td>
       <td class="path-cell">${pathTrail(o, stationsInfo)}<div class="mini-skate">${skateboardSVG(o)}</div></td>
       <td>${o.station_status}</td>
     </tr>
-    <tr class="detail-row">
+    <tr class="detail-row${sel}" data-order="${o.id}">
       <td class="detail-label">Station</td>
-      <td colspan="3">${locationText(o, stationsInfo)} &nbsp; ${workflow === "ok" ? "" : badge(workflow) + " " + problemText(workflowProblems(o, stations))}</td>
+      <td colspan="3">${locationText(o, stationsInfo)} &nbsp; ${workflow === "ok" ? "" : badge(workflow) + " "} ${qcBadge(o, "n_complete_assembly")} ${workflow === "ok" ? "" : problemText(workflowProblems(o, stations))}</td>
     </tr>
-    <tr class="detail-row">
+    <tr class="detail-row${sel}" data-order="${o.id}">
       <td class="detail-label">Wanted</td>
       <td colspan="3">Front: ${o.wheel_color_front} &nbsp;&nbsp; Rear: ${o.wheel_color_rear} &nbsp;&nbsp; Torque: ${o.torque_setting}${terms ? "<br><span class=\"muted\">" + terms + "</span>" : ""}</td>
     </tr>
-    <tr class="detail-row">
+    <tr class="detail-row${sel}" data-order="${o.id}">
       <td class="detail-label">Applied</td>
-      <td colspan="3">Front: ${applied.front ?? "--"} &nbsp;&nbsp; Rear: ${applied.rear ?? "--"} &nbsp;&nbsp; Torque: ${applied.torque ?? "--"} &nbsp; ${badge(content)} ${problemText(contentProblems(o))}</td>
+      <td colspan="3">Front: ${applied.front ?? "--"} &nbsp;&nbsp; Rear: ${applied.rear ?? "--"} &nbsp;&nbsp; Torque: ${applied.torque ?? "--"} &nbsp; ${badge(content)} ${qcBadge(o, "n_content_correct")} ${problemText(contentProblems(o))}</td>
     </tr>
-    <tr class="detail-row">
+    <tr class="detail-row${sel}" data-order="${o.id}">
       <td class="detail-label">Deadline</td>
-      <td colspan="3">${meter(duration.elapsed, duration.max, duration.violation)} ${fmtSec(duration.elapsed)} of ${fmtSec(duration.max)}${duration.own ? "" : " (policy limit)"} &nbsp; ${badge(duration.violation ? "bad" : "ok")} <span class="muted">${deadlineNote}</span></td>
+      <td colspan="3">${meter(duration.elapsed, duration.max, duration.violation)} ${fmtSec(duration.elapsed)} of ${fmtSec(duration.max)}${duration.own ? "" : " (policy limit)"} &nbsp; ${badge(duration.violation ? "bad" : "ok")} ${qcBadge(o, "n_max_duration")} <span class="muted">${deadlineNote}</span></td>
     </tr>
-    <tr class="detail-row">
+    <tr class="detail-row${sel}" data-order="${o.id}">
       <td class="detail-label">Energy</td>
-      <td colspan="3">${meter(energy.used, energy.budget, energy.violation)} ${fmtUnits(energy.used)} of ${fmtUnits(energy.budget)} units${energy.own ? "" : " (policy limit)"} &nbsp; ${badge(energy.parts.length ? (energy.violation ? "bad" : "ok") : "unknown")}${energy.violation ? ` <span class="problem">${fmtUnits(energy.used - energy.budget)} units over budget</span>` : ""}${energy.parts.length ? `<br><span class="muted">${energy.parts.map(p => `${p.label} ${fmtUnits(p.energy)}`).join(" &nbsp;+&nbsp; ")}</span>` : ""}</td>
+      <td colspan="3">${meter(energy.used, energy.budget, energy.violation)} ${fmtUnits(energy.used)} of ${fmtUnits(energy.budget)} units${energy.own ? "" : " (policy limit)"} &nbsp; ${badge(energy.parts.length ? (energy.violation ? "bad" : "ok") : "unknown")} ${qcBadge(o, "n_energy_budget")}${energy.violation ? ` <span class="problem">${fmtUnits(energy.used - energy.budget)} units over budget</span>` : ""}${energy.parts.length ? `<br><span class="muted">${energy.parts.map(p => `${p.label} ${fmtUnits(p.energy)}`).join(" &nbsp;+&nbsp; ")}</span>` : ""}</td>
     </tr>
   `;
   }).join("");
+  body.querySelectorAll("tr.selected-order").forEach(tr => {
+    tr.title = "Click to remove the highlight";
+    tr.addEventListener("click", () => selectOrder(null));
+  });
 }
 
 async function tick() {
@@ -779,8 +1346,28 @@ async function tick() {
     } catch (e) {
       // /policy/ not available -- keep the fallback default.
     }
+    try {
+      lastQueue = await fetchQueue();         // orders waiting for a free skateboard agent
+    } catch (e) {
+      // /queue/ not available -- keep the last number.
+    }
+    try {
+      const belt = await fetchBelt();         // the factory's belt speed is the truth: show it in the selector
+      const sel = document.getElementById("opt-speed");
+      if (belt && Array.isArray(belt.speeds) && sel && document.activeElement !== sel
+          && belt.speeds.join() !== [...sel.options].map(o => o.value).join()) {
+        sel.replaceChildren(...belt.speeds.map(n => new Option(n[0].toUpperCase() + n.slice(1), n)));
+        sel.value = beltSpeed;
+      }
+      if (belt && belt.speed && sel && document.activeElement !== sel && sel.value !== belt.speed && [...sel.options].some(o => o.value === belt.speed)) sel.value = belt.speed;
+      if (belt && belt.speed) beltSpeed = belt.speed;
+    } catch (e) {
+      // older factory without /belt/: the selector has no effect
+    }
     const stations = [...new Set((stationsInfo || []).map(s => s.station))];
     updateFloor(orders || [], stationsInfo || []);
+    renderQueue(lastQueue);
+    renderAgents(lastQueue);
     renderTable(orders || [], stations, stationsInfo || []);
     try { 
       renderDashboard(orders || [], stations, stationsInfo || []); 
@@ -793,5 +1380,6 @@ async function tick() {
 }
 
 initControls();
+requestAnimationFrame(stepSprites);
 tick();
 setInterval(tick, POLL_MS);

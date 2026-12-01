@@ -9,12 +9,67 @@ body {
 h1 { font-weight: 500; margin-bottom: 20px; }
 h2 { font-weight: 500; font-size: 16px; margin: 24px 0 12px; }
 
+/* The floor is drawn at a fixed size and scaled as one piece to fit the window (fitFloor in app.js):
+   .floor-fit takes the scaled size in the page, .factory-floor is scaled from its top left corner. */
+.floor-fit { position: relative; margin: 0 auto 24px; }
 .factory-floor {
   position: relative;
   width: 940px;
   height: 560px;
-  margin: 0 auto 24px;
+  transform-origin: 0 0;
 }
+
+/* --- Conveyors ---
+   The belts are drawn under the boxes: plain grey bands. Top belt: left to right. Bottom belt: right to left.
+   They end at the rectangle of a station type (the skate then jumps to its station inside it). */
+.belt-layer { position: absolute; left: 0; top: 0; pointer-events: none; overflow: visible; }
+.belt-edge { fill: none; stroke: #66666d; stroke-linecap: square; stroke-linejoin: miter; }
+.belt-fill { fill: none; stroke: #4a4a50; stroke-linecap: square; stroke-linejoin: miter; }
+.belt-dir { stroke: #8a8a8f; stroke-width: 1.5; fill: none; }
+
+/* the rectangle of one station type; its instance boxes sit inside it */
+.floor-box.type-rect { background: #1e1e21; border-color: #5a5a5f; border-top-width: 3px; border-radius: 8px; }
+
+/* the queue of new orders: a vertical line left of the Empty box, ids stacked top to bottom (next to be taken on top) */
+.orders-queue {
+  position: absolute; box-sizing: border-box; overflow: hidden; cursor: default;
+  border: 1px solid #555; border-radius: 8px; background: #1e1e21;
+}
+.oq-head { position: absolute; top: 0; left: 0; right: 0; padding-top: 5px; text-align: center; line-height: 1.1; }
+.oq-count { display: block; font-size: 20px; font-weight: 700; color: #f0c85a; }
+.oq-cap { font-size: 9px; color: #999; }
+.oq-line { position: absolute; left: 50%; top: 44px; bottom: 8px; width: 2px; margin-left: -1px; background: #3a3a3f; }
+.oq-ids { position: absolute; top: 50px; left: 0; right: 0; display: flex; flex-direction: column; align-items: center; gap: 4px; }
+/* an order in the queue has no colour yet: a white circle (it takes its handler's colour when its skate is made) */
+.oq-id {
+  position: relative; box-sizing: border-box; min-width: 38px; height: 22px; padding: 0 6px;
+  border-radius: 11px; line-height: 22px; text-align: center; font-size: 12px; font-weight: 700; color: #111;
+  background: #fff;
+}
+.oq-id.next { box-shadow: 0 0 0 2px #1e1e21, 0 0 0 3px #f0c85a; }
+.oq-id.more { background: #444 !important; color: #ccc; font-weight: 600; }
+.oq-id.new { animation: oqIn 0.5s ease-out; }
+
+/* which skateboard agent is doing which order: one row per agent, left of the queue */
+.orders-agents {
+  position: absolute; box-sizing: border-box; overflow: hidden; cursor: default;
+  border: 1px solid #555; border-radius: 8px; background: #1e1e21;
+}
+.oa-head { position: absolute; top: 0; left: 0; right: 0; padding-top: 5px; text-align: center; line-height: 1.1; }
+.oa-count { display: block; font-size: 18px; font-weight: 700; color: #7ee08a; }
+.oa-cap { font-size: 9px; color: #999; }
+.oa-rows { position: absolute; top: 50px; left: 4px; right: 4px; display: flex; flex-direction: column; gap: 4px; }
+.oa-row { display: flex; align-items: center; justify-content: space-between; height: 22px; }
+.oa-name { font-size: 11px; color: #aaa; white-space: nowrap; display: inline-flex; align-items: center; gap: 4px; }
+.oa-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; }      /* the handler's colour */
+.oa-order {
+  box-sizing: border-box; min-width: 34px; height: 22px; padding: 0 6px; border-radius: 11px;
+  line-height: 22px; text-align: center; font-size: 12px; font-weight: 700; color: #111;
+}
+.oa-order.taking { box-shadow: 0 0 0 2px #1e1e21, 0 0 0 3px #f0c85a; }      /* order taken, skate not made yet */
+.oa-order.none { background: transparent; color: #666; font-weight: 400; border: 1px dashed #444; line-height: 20px; }
+.oa-order[data-order] { cursor: pointer; }
+@keyframes oqIn { 0% { opacity: 0; transform: translateY(-8px) scale(0.6); } 100% { opacity: 1; transform: none; } }
 
 #stations { overflow-x: auto; }
 
@@ -40,16 +95,27 @@ h2 { font-weight: 500; font-size: 16px; margin: 24px 0 12px; }
   color: #999;
 }
 .station-queue-count b { font-size: 12px; color: #ddd; }
+/* degradation: a small orange badge in the top left corner (the details are in its tooltip); hidden when the station is healthy */
 .station-flags {
   position: absolute;
-  top: 7px;
-  left: 10px;
+  top: 6px;
+  left: 8px;
+  display: none;
+  padding: 1px 6px;
+  border-radius: 8px;
+  background: #ff9d5c;
+  color: #1c1c1e;
   font-size: 10px;
-  color: #ff9d5c;
+  font-weight: 700;
+  line-height: 14px;
+  white-space: nowrap;
+  cursor: help;
 }
+.station-flags.on { display: block; }
+.floor-box.station-box.degraded { border-top-color: #ff9d5c; border-right-color: #ff9d5c; border-bottom-color: #ff9d5c; box-shadow: inset 0 0 0 1px rgba(255, 157, 92, 0.35); }
 .queue-caption {
   position: absolute;
-  top: 70px;
+  top: 80px;
   left: 8px;
   right: 8px;
   padding-top: 2px;
@@ -125,6 +191,11 @@ h2 { font-weight: 500; font-size: 16px; margin: 24px 0 12px; }
 }
 .ef-empty-box { border-top-color: #777; border-top-width: 3px; }
 .ef-finished-box { border-top-color: #7ee08a; border-top-width: 3px; }
+/* the quality control box, right above Finished: quality_control looks into the order here */
+.ef-qc-box { border-style: solid; border-color: #6a6a70; border-top-color: #f0c85a; border-top-width: 3px; background: #24231f; }
+/* the storage rack: blank skates, drawn under the order skates and not clickable */
+.rack-blanks { position: absolute; left: 0; top: 0; }
+.skate-sprite.blank-skate { z-index: 5; cursor: default; pointer-events: none; opacity: 0.85; }
 
 .skate-sprite {
   position: absolute;
@@ -132,8 +203,9 @@ h2 { font-weight: 500; font-size: 16px; margin: 24px 0 12px; }
   width: 70px;
   height: 35px;
   cursor: pointer;
-  /* --move-ms is set from the "Animation" selector (default: slow) */
-  transition: left var(--move-ms, 2000ms) ease-in-out, top var(--move-ms, 2000ms) ease-in-out;
+  /* left/top are moved frame by frame by app.js (stepSprites) so the skate follows the belts;
+     it is only turned on its side (transform) on the vertical parts of a belt */
+  transition: transform 0.2s ease-in-out;
 }
 .skate-sprite .skate-svg { width: 100%; height: 100%; }
 
@@ -156,6 +228,10 @@ th { color: #a0a0a0; font-weight: 500; }
 .badge.ok { background: #1e3d24; color: #7ee08a; }
 .badge.bad { background: #402020; color: #ff8080; }
 .badge.unknown { background: #333; color: #aaa; }
+/* quality_control's verdict ("ok" / "violation") next to the badge it is about: outlined, so it is not mistaken for it */
+.badge.qc { background: transparent; border: 1px solid currentColor; padding: 1px 7px; font-weight: 600; }
+.badge.qc.ok { color: #7ee08a; }
+.badge.qc.bad { color: #ff8080; }
 
 .path-cell { white-space: nowrap; font-size: 12px; }
 .chip {
@@ -182,13 +258,20 @@ th { color: #a0a0a0; font-weight: 500; }
 .meter-fill { display: block; height: 100%; }
 .meter-fill.ok { background: #4caf63; }
 .meter-fill.bad { background: #e05555; }
-.station-effects { position: absolute; top: 21px; left: 10px; font-size: 9px; color: #999; }
-.station-energy { position: absolute; top: 21px; right: 8px; font-size: 10px; color: #e6c95c; }
-.station-effects.degraded, .station-energy.degraded { color: #ff9d5c; font-weight: 600; }
+/* one short line under the station's name: faults and energy per pass (slow - fast); orange while the station is degraded */
+.station-stats {
+  position: absolute; top: 23px; left: 8px; right: 8px;
+  display: flex; justify-content: center; gap: 10px;
+  font-size: 10px; line-height: 12px; white-space: nowrap; overflow: hidden;
+}
+.station-effects { color: #999; }
+.station-energy { color: #e6c95c; }
+.station-stats.degraded .station-effects, .station-stats.degraded .station-energy { color: #ff9d5c; font-weight: 600; }
+ 
 
 /* --- Travel lines ---
-   One arrow per move, drawn while the skate slides (same duration and easing as the sprite), then it lingers and fades.
-   Moves between zones (station <-> station, Empty, Finished) are thick; moves inside one station are thin. */
+   One arrow per move, drawn while the skate rides (same duration and constant speed as the sprite), then it lingers and fades.
+   Moves between station rectangles run inside the belt (thick, with the order number); jumps inside a rectangle are thin. */
 .travel-layer {
   position: absolute; left: 0; top: 0;
   z-index: 5;               /* above the boxes, below the skates */
@@ -198,9 +281,15 @@ th { color: #a0a0a0; font-weight: 500; }
 .travel-line {
   fill: none; stroke-linecap: round; stroke-linejoin: round;
   stroke-dasharray: 1; stroke-dashoffset: 1;       /* pathLength="1": the whole line is one dash */
-  animation: travelDraw var(--dur, 2000ms) ease-in-out forwards;
+  animation: travelDraw var(--dur, 2000ms) linear var(--delay, 0ms) forwards;   /* same constant speed as the skate */
 }
-.travel-head { opacity: 0; animation: headIn 0.15s linear var(--dur, 2000ms) forwards; }
+.travel-head { opacity: 0; animation: headIn 0.15s linear calc(var(--delay, 0ms) + var(--dur, 2000ms)) forwards; }
+/* the order number on its ellipse, on the arrow inside the belt */
+.travel-tag { opacity: 0; animation: headIn 0.15s linear var(--delay, 0ms) forwards; }
+.travel-tag text { font-size: 15px; font-weight: 700; fill: #111; text-anchor: middle; dominant-baseline: central; }
+/* the arrow on a belt is complete from the moment the skate has its destination: nothing is drawn over time */
+.travel-seg.formed .travel-line { animation: none; stroke-dashoffset: 0; }
+.travel-seg.formed .travel-head, .travel-seg.formed .travel-tag { animation: none; opacity: 1; }
 @keyframes travelDraw { to { stroke-dashoffset: 0; } }
 @keyframes headIn { to { opacity: 1; } }
 @keyframes travelFade { to { opacity: 0; } }
@@ -224,3 +313,19 @@ th { color: #a0a0a0; font-weight: 500; }
 .chart-title { font-size: 13px; color: #ddd; margin-bottom: 2px; }
 .chart-svg { width: 100%; height: auto; display: block; }
 .chart-note { font-size: 11px; color: #777; padding: 0 0 4px 4px; }
+
+/* "Small travel lines" switched off: the thin arrows of the moves inside a station block are hidden */
+.travel-layer.no-jumps .travel-jump { display: none; }
+.floor-controls label:has(input:disabled) { color: #666; }
+
+/* a finished skate can be clicked: it scrolls to its order in the Orders table */
+.skate-sprite.finished-skate:hover { filter: brightness(1.15); }
+.skate-sprite.finished-skate.selected { filter: drop-shadow(0 0 4px #ffd54f) drop-shadow(0 0 2px #ffd54f); }
+
+/* the order selected from the floor: all its rows highlighted */
+#orders-body tr.selected-order td { background: #3a3216; }
+#orders-body tr.order-row.selected-order td { border-top: 2px solid #ffd54f; }
+#orders-body tr.selected-order td:first-child { box-shadow: inset 3px 0 0 #ffd54f; }
+#orders-body tr.selected-order { cursor: pointer; }
+#orders-body tr.order-row.selected-order td:first-child { font-weight: 700; color: #ffd54f; }
+#orders-body tr { scroll-margin-top: 16px; }
